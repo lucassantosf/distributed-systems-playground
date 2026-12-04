@@ -105,3 +105,21 @@ def list_conversations_by_repo(
         )
         for c in conversations
     ]
+
+
+@router.delete(
+    "/conversations/{conversation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Deletar uma conversa e suas mensagens",
+)
+def delete_conversation(
+    conversation_id: UUID,
+    store: ConversationStoreDep,
+):
+    deleted = store.delete(conversation_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Conversa {conversation_id} não encontrada.",
+        )
+    return None

@@ -15,6 +15,7 @@ export const RepoSubmit: React.FC<RepoSubmitProps> = ({ onReady }) => {
   const [currentRepoId, setCurrentRepoId] = useState<string | null>(null);
   const [status, setStatus] = useState<RepositoryStatus | null>(null);
   const [repoName, setRepoName] = useState<string>("");
+  const [alreadyExists, setAlreadyExists] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
@@ -89,6 +90,7 @@ export const RepoSubmit: React.FC<RepoSubmitProps> = ({ onReady }) => {
     setLoading(true);
     setStatus("pending");
     setCurrentRepoId(null);
+    setAlreadyExists(false);
 
     try {
       const res = await fetch("/api/repos", {
@@ -110,14 +112,24 @@ export const RepoSubmit: React.FC<RepoSubmitProps> = ({ onReady }) => {
       const data: CreateRepositoryResponse = await res.json();
       setCurrentRepoId(data.id);
       setStatus(data.status);
+      setAlreadyExists(Boolean(data.already_exists));
 
-      const derivedName = cleanUrl.split("/").pop() || cleanUrl;
+      const derivedName = data.name || cleanUrl.split("/").pop() || cleanUrl;
       setRepoName(derivedName);
+
+      if (data.status === "ready") {
+        setLoading(false);
+        window.setTimeout(() => {
+          onReady({ id: data.id, name: derivedName, url: cleanUrl });
+        }, 1000);
+        return;
+      }
 
       startPolling(data.id, derivedName, cleanUrl);
     } catch (err) {
       setLoading(false);
       setStatus(null);
+      setAlreadyExists(false);
       setError(
         err instanceof Error
           ? err.message
@@ -130,6 +142,7 @@ export const RepoSubmit: React.FC<RepoSubmitProps> = ({ onReady }) => {
     clearPolling();
     setLoading(false);
     setStatus(null);
+    setAlreadyExists(false);
     setCurrentRepoId(null);
     setError(null);
   };
@@ -227,7 +240,7 @@ export const RepoSubmit: React.FC<RepoSubmitProps> = ({ onReady }) => {
             )}
             {status === "ready" && (
               <span className="status-badge badge-ready">
-                ✓ Pronto
+                {alreadyExists ? "✓ Já cadastrado! Abrindo chat..." : "✓ Pronto"}
               </span>
             )}
             {status === "error" && (

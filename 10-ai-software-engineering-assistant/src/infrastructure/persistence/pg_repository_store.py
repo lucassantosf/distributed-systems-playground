@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from uuid import UUID
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from src.application.interfaces.repository_store import RepositoryStore
@@ -31,6 +32,19 @@ class PgRepositoryStore(RepositoryStore):
             return None
         return self._to_entity(model)
 
+    def get_by_github_url(self, github_url: str) -> Repository | None:
+        clean_url = github_url.strip().rstrip("/")
+        model = (
+            self.db.query(RepositoryModel)
+            .filter(
+                func.lower(func.rtrim(RepositoryModel.github_url, "/")) == clean_url.lower()
+            )
+            .first()
+        )
+        if not model:
+            return None
+        return self._to_entity(model)
+
     def update_status(self, repo_id: UUID, status: RepositoryStatus) -> None:
         model = self.db.query(RepositoryModel).filter(RepositoryModel.id == repo_id).first()
         if model:
@@ -46,6 +60,14 @@ class PgRepositoryStore(RepositoryStore):
             .all()
         )
         return [self._to_entity(m) for m in models]
+
+    def delete(self, repo_id: UUID) -> bool:
+        model = self.db.query(RepositoryModel).filter(RepositoryModel.id == repo_id).first()
+        if not model:
+            return False
+        self.db.delete(model)
+        self.db.commit()
+        return True
 
     @staticmethod
     def _to_entity(model: RepositoryModel) -> Repository:

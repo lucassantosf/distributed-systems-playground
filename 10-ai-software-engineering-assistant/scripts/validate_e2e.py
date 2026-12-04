@@ -93,8 +93,8 @@ def step_submit_repository(client: httpx.Client, repo_url: str) -> tuple[Optiona
         )
         duration = time.perf_counter() - start_time
 
-        if response.status_code != 201:
-            err = f"Status code inesperado: {response.status_code} (esperado 201). Resposta: {response.text}"
+        if response.status_code not in (200, 201):
+            err = f"Status code inesperado: {response.status_code} (esperado 200 ou 201). Resposta: {response.text}"
             fail(err)
             return None, StepResult(
                 name="1. Submissão do Repositório (POST /repos)",

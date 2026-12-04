@@ -562,7 +562,7 @@ Atualizar o README com a seção de **Setup** e **Executar**: pré-requisitos (D
 | Card | Descrição |
 |---|---|
 | [OK] **F2-1** | **Redis + Celery (TaskDispatcher)** — substituir `AsyncioTaskDispatcher` por `CeleryTaskDispatcher` implementando o mesmo contrato `TaskDispatcher`. Nenhum Use Case ou rota precisará mudar — apenas a implementação registrada em `dependencies.py` e a configuração do Docker Compose |
-| [*] **F2-2** | **Histórico de Conversas** — criar entidade `Conversation` no domínio, persistir mensagens e respostas, e permitir retomar conversas anteriores. O chat deixa de ser stateless |
+| [OK] **F2-2** | **Histórico de Conversas** — criar entidade `Conversation` no domínio, persistir mensagens e respostas, e permitir retomar conversas anteriores. O chat deixa de ser stateless |
 | [*] **F2-3** | **Tool Calling com LLM** — permitir que o LLM chame ferramentas (ex: buscar um arquivo específico, listar módulos do repo) em vez de depender apenas do RAG passivo |
 | [*] **F2-4** | **Rastreabilidade de Respostas** — exibir na UI os trechos exatos de código que embasaram cada resposta, com destaque visual e link para o arquivo no GitHub |
 | [*] **F2-5** | **Análise de Dependências** — Use Case `AnalyzeRepository`: gerar mapa de dependências entre módulos (imports, chamadas entre serviços) e expô-lo na UI |

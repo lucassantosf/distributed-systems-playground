@@ -119,15 +119,14 @@ body {
 
 .sidebar-item {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
   width: 100%;
   background: none;
   border: none;
   cursor: pointer;
   padding: 0.55rem 0.9rem;
   text-align: left;
-  gap: 0.15rem;
   border-left: 3px solid transparent;
   transition: background 0.15s, border-color 0.15s;
 }
@@ -141,18 +140,49 @@ body {
   border-left-color: var(--primary);
 }
 
+.sidebar-item-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+  flex: 1;
+}
+
 .sidebar-item-title {
   font-size: 0.82rem;
   color: var(--text-main);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 185px;
+  max-width: 155px;
 }
 
 .sidebar-item-date {
   font-size: 0.72rem;
   color: var(--text-muted);
+}
+
+.sidebar-delete-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0.2rem 0.4rem;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  opacity: 0.5;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  flex-shrink: 0;
+  margin-left: 0.4rem;
+}
+
+.sidebar-item:hover .sidebar-delete-btn {
+  opacity: 1;
+}
+
+.sidebar-delete-btn:hover:not(:disabled) {
+  color: var(--error);
+  background: rgba(239, 68, 68, 0.15);
 }
 
 .app-header {
@@ -848,7 +878,6 @@ body {
   border-radius: 8px;
   color: var(--text-main);
   text-align: left;
-  cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
   width: 100%;
 }
@@ -856,6 +885,15 @@ body {
 .repo-conv-item:hover {
   background: var(--surface-hover);
   border-color: rgba(59, 130, 246, 0.4);
+}
+
+.repo-conv-content {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
 }
 
 .repo-conv-title {
@@ -871,5 +909,38 @@ body {
   font-size: 0.75rem;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.conv-delete-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0.25rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  margin-left: 0.75rem;
+  opacity: 0.6;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  flex-shrink: 0;
+}
+
+.conv-delete-btn:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--error);
+  background: rgba(239, 68, 68, 0.15);
+}
+
+.btn-danger-subtle {
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.btn-danger-subtle:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fee2e2;
+  border-color: rgba(239, 68, 68, 0.5);
 }
 

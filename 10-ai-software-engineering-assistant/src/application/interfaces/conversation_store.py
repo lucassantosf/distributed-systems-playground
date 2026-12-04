@@ -43,3 +43,8 @@ class ConversationStore(ABC):
     def touch(self, conversation_id: UUID) -> None:
         """Atualiza o `updated_at` da conversa (chamado após cada mensagem)."""
         ...
+
+    @abstractmethod
+    def delete(self, conversation_id: UUID) -> bool:
+        """Remove uma conversa e suas mensagens em cascata. Retorna True se removida."""
+        ...

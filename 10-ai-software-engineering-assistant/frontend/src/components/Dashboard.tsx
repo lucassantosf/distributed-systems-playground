@@ -22,6 +22,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [items, setItems] = useState<RepoWithConversations[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deletingRepoId, setDeletingRepoId] = useState<string | null>(null);
+  const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
 
   const fetchRepos = useCallback(async () => {
     setLoading(true);
@@ -55,7 +57,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
         if (item.repo.id !== repoId) return item;
         const willExpand = !item.expanded;
         if (willExpand && item.conversations.length === 0) {
-          // carrega conversas ao expandir pela primeira vez
           loadConversations(repoId);
         }
         return { ...item, expanded: willExpand };
@@ -85,6 +86,59 @@ export const Dashboard: React.FC<DashboardProps> = ({
           item.repo.id === repoId ? { ...item, loadingConvs: false } : item
         )
       );
+    }
+  };
+
+  const handleDeleteRepo = async (repoId: string, repoName: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const confirmed = window.confirm(
+      `Tem certeza que deseja excluir o repositório "${repoName}"?\n\nEsta ação removerá permanentemente o repositório, todos os chunks indexados e o histórico de conversas associado.`
+    );
+    if (!confirmed) return;
+
+    setDeletingRepoId(repoId);
+    try {
+      const res = await fetch(`/api/repos/${repoId}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Falha ao excluir repositório (${res.status})`);
+      }
+      setItems((prev) => prev.filter((item) => item.repo.id !== repoId));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Erro ao excluir repositório.");
+    } finally {
+      setDeletingRepoId(null);
+    }
+  };
+
+  const handleDeleteConv = async (
+    repoId: string,
+    convId: string,
+    convTitle: string,
+    e: React.MouseEvent
+  ) => {
+    e.stopPropagation();
+    const confirmed = window.confirm(`Deseja excluir a conversa "${convTitle}"?`);
+    if (!confirmed) return;
+
+    setDeletingConvId(convId);
+    try {
+      const res = await fetch(`/api/conversations/${convId}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Falha ao excluir conversa (${res.status})`);
+      }
+      setItems((prev) =>
+        prev.map((item) => {
+          if (item.repo.id !== repoId) return item;
+          return {
+            ...item,
+            conversations: item.conversations.filter((c) => c.id !== convId),
+          };
+        })
+      );
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Erro ao excluir conversa.");
+    } finally {
+      setDeletingConvId(null);
     }
   };
 
@@ -192,6 +246,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   >
                     {expanded ? "▲ Histórico" : "▼ Histórico"}
                   </button>
+                  <button
+                    className="btn btn-sm btn-danger-subtle repo-delete-btn"
+                    onClick={(e) => handleDeleteRepo(repo.id, repo.name, e)}
+                    disabled={deletingRepoId === repo.id}
+                    title="Excluir este repositório"
+                  >
+                    {deletingRepoId === repo.id ? (
+                      <>
+                        <span className="spinner" style={{ width: 12, height: 12 }} /> Excluindo...
+                      </>
+                    ) : (
+                      "🗑 Excluir"
+                    )}
+                  </button>
                 </div>
               </div>
 
@@ -210,21 +278,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   )}
                   {!loadingConvs &&
                     conversations.map((conv) => (
-                      <button
-                        key={conv.id}
-                        className="repo-conv-item"
-                        onClick={() =>
-                          onOpenChat(
-                            { id: repo.id, name: repo.name, url: repo.github_url },
-                            conv.id
-                          )
-                        }
-                      >
-                        <span className="repo-conv-title">💬 {conv.title}</span>
-                        <span className="repo-conv-date">
-                          {formatDate(conv.updated_at)}
-                        </span>
-                      </button>
+                      <div key={conv.id} className="repo-conv-item">
+                        <div
+                          className="repo-conv-content"
+                          onClick={() =>
+                            onOpenChat(
+                              { id: repo.id, name: repo.name, url: repo.github_url },
+                              conv.id
+                            )
+                          }
+                          title="Abrir esta conversa"
+                        >
+                          <span className="repo-conv-title">💬 {conv.title}</span>
+                          <span className="repo-conv-date">
+                            {formatDate(conv.updated_at)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="conv-delete-btn"
+                          onClick={(e) => handleDeleteConv(repo.id, conv.id, conv.title, e)}
+                          disabled={deletingConvId === conv.id}
+                          title="Excluir esta conversa"
+                        >
+                          {deletingConvId === conv.id ? "..." : "✕"}
+                        </button>
+                      </div>
                     ))}
                 </div>
               )}

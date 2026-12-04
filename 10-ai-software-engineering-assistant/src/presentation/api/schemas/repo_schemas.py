@@ -43,6 +43,8 @@ class CreateRepositoryRequest(BaseModel):
 class CreateRepositoryResponse(BaseModel):
     id: UUID
     status: str
+    already_exists: bool = False
+    name: str | None = None
 
 
 class RepositoryResponse(BaseModel):

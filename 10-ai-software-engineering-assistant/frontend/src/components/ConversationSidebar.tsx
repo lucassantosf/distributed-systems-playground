@@ -6,6 +6,7 @@ interface ConversationSidebarProps {
   activeConversationId: string | null;
   onSelectConversation: (id: string) => void;
   onNewConversation: () => void;
+  onDeleteActiveConversation?: () => void;
   refreshTrigger: number; // incrementar para forçar reload da lista
 }
 
@@ -14,10 +15,12 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   activeConversationId,
   onSelectConversation,
   onNewConversation,
+  onDeleteActiveConversation,
   refreshTrigger,
 }) => {
   const [conversations, setConversations] = useState<ConversationListItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const fetchConversations = useCallback(async () => {
     setLoading(true);
@@ -37,6 +40,32 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   useEffect(() => {
     fetchConversations();
   }, [fetchConversations, refreshTrigger]);
+
+  const handleDelete = async (convId: string, convTitle: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const confirmed = window.confirm(`Deseja excluir a conversa "${convTitle}"?`);
+    if (!confirmed) return;
+
+    setDeletingId(convId);
+    try {
+      const res = await fetch(`/api/conversations/${convId}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`Falha ao excluir conversa (${res.status})`);
+      }
+      setConversations((prev) => prev.filter((c) => c.id !== convId));
+      if (activeConversationId === convId) {
+        if (onDeleteActiveConversation) {
+          onDeleteActiveConversation();
+        } else {
+          onNewConversation();
+        }
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Erro ao excluir conversa.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const formatDate = (iso: string) => {
     const d = new Date(iso);
@@ -71,15 +100,26 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
           <div className="sidebar-empty">Nenhuma conversa ainda.</div>
         )}
         {conversations.map((conv) => (
-          <button
+          <div
             key={conv.id}
             className={`sidebar-item ${activeConversationId === conv.id ? "sidebar-item-active" : ""}`}
             onClick={() => onSelectConversation(conv.id)}
             title={conv.title}
           >
-            <span className="sidebar-item-title">{conv.title}</span>
-            <span className="sidebar-item-date">{formatDate(conv.updated_at)}</span>
-          </button>
+            <div className="sidebar-item-content">
+              <span className="sidebar-item-title">{conv.title}</span>
+              <span className="sidebar-item-date">{formatDate(conv.updated_at)}</span>
+            </div>
+            <button
+              type="button"
+              className="sidebar-delete-btn"
+              onClick={(e) => handleDelete(conv.id, conv.title, e)}
+              disabled={deletingId === conv.id}
+              title="Excluir conversa"
+            >
+              {deletingId === conv.id ? "..." : "✕"}
+            </button>
+          </div>
         ))}
       </div>
     </aside>

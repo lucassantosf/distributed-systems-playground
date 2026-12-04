@@ -3,6 +3,8 @@ export type RepositoryStatus = "pending" | "indexing" | "ready" | "error";
 export interface CreateRepositoryResponse {
   id: string;
   status: RepositoryStatus;
+  already_exists?: boolean;
+  name?: string;
 }
 
 export interface RepositoryResponse {

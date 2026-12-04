@@ -45,6 +45,19 @@ class RepositoryStore(ABC):
         ...
 
     @abstractmethod
+    def get_by_github_url(self, github_url: str) -> Repository | None:
+        """
+        Busca um repositório pela sua URL do GitHub.
+
+        Args:
+            github_url: URL pública do repositório.
+
+        Returns:
+            Entidade Repository se encontrada, None caso contrário.
+        """
+        ...
+
+    @abstractmethod
     def update_status(self, repo_id: UUID, status: RepositoryStatus) -> None:
         """
         Atualiza o status de um repositório.
@@ -59,6 +72,14 @@ class RepositoryStore(ABC):
     def list_all(self) -> list[Repository]:
         """
         Retorna todos os repositórios cadastrados, ordenados pelo mais recente.
+        """
+        ...
+
+    @abstractmethod
+    def delete(self, repo_id: UUID) -> bool:
+        """
+        Remove um repositório e seus dados associados (chunks, conversas, etc).
+        Retorna True se removido, False se não encontrado.
         """
         ...
 

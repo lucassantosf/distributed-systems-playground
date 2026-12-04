@@ -118,3 +118,16 @@ class PgConversationStore(ConversationStore):
             .values(updated_at=datetime.now(timezone.utc))
         )
         self._db.commit()
+
+    def delete(self, conversation_id: UUID) -> bool:
+        """Remove uma conversa e suas mensagens associadas em cascata."""
+        model = (
+            self._db.query(ConversationModel)
+            .filter(ConversationModel.id == conversation_id)
+            .first()
+        )
+        if not model:
+            return False
+        self._db.delete(model)
+        self._db.commit()
+        return True

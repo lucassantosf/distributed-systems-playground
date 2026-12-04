@@ -232,6 +232,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         activeConversationId={conversationId}
         onSelectConversation={handleSelectConversation}
         onNewConversation={handleNewConversation}
+        onDeleteActiveConversation={handleNewConversation}
         refreshTrigger={sidebarRefresh}
       />
 
