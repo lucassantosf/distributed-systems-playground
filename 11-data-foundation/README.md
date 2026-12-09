@@ -1,0 +1,543 @@
+# 11 — Data Foundation
+## Descrição
+Este projeto explora, em um cenário genérico, como organizar dados de diferentes sistemas operacionais em uma fundação comum para análise e tomada de decisão.
+
+À medida que uma organização cresce, cada sistema pode desenvolver seus próprios processos para extrair, tratar e disponibilizar dados. As regras de negócio acabam espalhadas, novas análises dependem de mudanças em vários lugares e os resultados podem divergir. Consultas analíticas também podem competir com as operações do dia a dia, enquanto dados sem histórico dificultam corrigir regras e reconstruir resultados passados.
+
+A proposta conceitual é separar a captura dos dados, sua preservação, sua transformação em informações compreensíveis para o negócio e sua disponibilização para diferentes consumidores. A fundação deve permitir que as equipes evoluam as análises sem acoplar cada sistema operacional a cada painel ou relatório.
+
+## Problema a explorar
+
+O protótipo deverá representar uma organização que:
+
+- mantém dados distribuídos por vários sistemas e fontes;
+- precisa combinar esses dados para acompanhar processos e indicadores do negócio;
+- possui regras de transformação e definições de métricas que podem mudar;
+- precisa consultar o histórico para corrigir ou recalcular resultados;
+- atende consumidores internos e, em alguns casos de uso, consumidores de diferentes clientes;
+- precisa limitar a exposição de dados sensíveis e assegurar que cada cliente acesse somente seus próprios dados;
+- demanda diferentes ritmos de atualização, de acordo com a necessidade de cada informação.
+
+O desafio é criar um fluxo compreensível e confiável, no qual as fontes não precisem conhecer os consumidores analíticos, os dados possam ser reconstruídos a partir de um histórico preservado e as informações publicadas tenham significado e limites de acesso claros.
+
+## Objetivos conceituais
+
+- Centralizar a responsabilidade pelas transformações e definições analíticas.
+- Preservar dados históricos para permitir auditoria, correção e reprocessamento.
+- Evitar que análises pesadas prejudiquem os sistemas que sustentam as operações.
+- Separar dados recebidos, dados organizados para análise e dados preparados para consumo.
+- Tornar explícitos a qualidade, o significado, a origem e a responsabilidade pelos dados.
+- Considerar privacidade, acesso mínimo necessário e isolamento entre clientes ao longo do fluxo.
+- Permitir diferentes necessidades de atualização sem tratar todas as fontes da mesma forma.
+
+## Camadas conceituais
+
+```text
+Sistemas e fontes de dados
+          │
+          ▼
+1. Captura e proteção das origens
+          │
+          ▼
+2. Preservação dos dados brutos e do histórico
+          │
+          ▼
+3. Transformação e publicação
+          │
+          ▼
+4. Consumo analítico
+
+Preocupações transversais: governança, qualidade, acesso, privacidade,
+acompanhamento do fluxo e responsabilidades.
+```
+
+### 1. Captura e proteção das origens
+
+Recebe dados dos sistemas que executam as operações da organização. Sua responsabilidade é transportar os dados necessários sem incorporar regras analíticas e sem sobrecarregar as origens.
+
+Esta camada também define quais informações podem seguir adiante e qual ritmo de atualização faz sentido para cada fonte ou conjunto de dados.
+
+Neste protótipo, Debezium Connect executa conectores que obtêm um snapshot inicial e, depois, acompanham as mudanças confirmadas nos logs transacionais das fontes (WAL no PostgreSQL e binlog no MySQL). Isso evita depender de consultas periódicas que releem tabelas inteiras, embora o snapshot e a captura ainda consumam recursos das origens. Kafka recebe esses eventos e os mantém temporariamente em tópicos: funciona como um fluxo intermediário que desacopla as fontes dos consumidores, permitindo que cada consumidor leia no seu ritmo e retome a partir de offsets disponíveis.
+
+### 2. Preservação dos dados brutos e do histórico
+
+Mantém uma cópia rastreável dos dados recebidos, preservando sua origem e suas mudanças ao longo do tempo. Essa camada deve permitir que informações sejam revistas e que resultados históricos sejam reconstruídos sem depender de novas consultas aos sistemas operacionais.
+
+O dado preservado representa o que foi recebido; interpretações e regras de negócio pertencem às camadas seguintes. Kafka é o transporte e buffer temporário do fluxo, não o arquivo histórico de longo prazo: neste protótipo, o MinIO cumpre o papel de arquivo durável, e o ClickHouse mantém uma cópia bruta consultável.
+
+### 3. Transformação e publicação
+
+Converte os dados preservados em conjuntos coerentes e úteis para análise. O trabalho pode incluir padronização, correção de inconsistências, combinação de fontes e aplicação de definições de negócio. Essas transformações organizam os dados em etapas progressivamente mais úteis para as equipes e para os consumidores previstos.
+
+Os dados disponibilizados para consumo devem ser estáveis e compreensíveis. Sua publicação funciona como um contrato: mudanças devem ser avaliadas para não alterar silenciosamente o significado ou interromper análises que dependem deles. As transformações devem ter responsáveis e definições explícitas para que uma métrica importante não assuma significados diferentes em áreas ou relatórios distintos.
+
+Quando o cenário envolve múltiplos clientes, os dados publicados precisam manter contexto suficiente para que o acesso possa ser limitado corretamente a cada cliente.
+
+### 4. Consumo analítico
+
+É a camada em que pessoas e aplicações consultam informações para acompanhar resultados, explorar tendências e apoiar decisões. Os consumidores devem usar dados publicados e definições compartilhadas, em vez de recriar regras essenciais de negócio por conta própria.
+
+O consumo pode atender públicos diferentes, como equipes internas e clientes, com permissões e experiências adequadas a cada público.
+
+## Preocupações transversais
+
+Essas responsabilidades atravessam as camadas e não pertencem a um único ponto do fluxo:
+
+| Preocupação | Questão a responder |
+|---|---|
+| Governança e responsabilidade | Quem conhece cada dado, define seu significado e responde por mudanças? |
+| Qualidade | Como identificar dados incompletos, inconsistentes, atrasados ou duplicados? |
+| Acompanhamento do fluxo | Como saber se os dados chegaram, foram processados e estão atualizados? |
+| Acesso e privacidade | Quais dados cada pessoa ou consumidor pode acessar, e por quanto tempo devem ser mantidos? |
+| Isolamento entre clientes | Como garantir que informações de um cliente não sejam expostas a outro? |
+| Reprocessamento | Como recalcular resultados quando uma regra muda ou um problema é corrigido? |
+| Mudanças nas fontes | Como perceber e tratar alterações que afetam os dados recebidos? |
+
+## Stack do protótipo
+
+Todos os componentes rodam localmente com Docker Compose. Não há cobrança de serviços em nuvem nem dependência de contas ou APIs pagas; a máquina ainda consome recursos, energia e espaço em disco. As imagens e dependências devem ter versões fixadas, evitando o uso de `latest`.
+
+| Papel | Tecnologia |
+|---|---|
+| Sistemas de origem | PostgreSQL e MySQL |
+| Captura de mudanças (CDC) | Debezium Connect e conectores Debezium |
+| Transporte e buffer de eventos | Apache Kafka em modo KRaft |
+| Arquivamento do bruto | MinIO, compatível com a API S3 |
+| Consumidor de arquivamento | Python 3.12, `confluent-kafka` e `boto3` |
+| Camada analítica e área consultável do bruto | ClickHouse |
+| Transformações e testes | dbt Core com `dbt-clickhouse` |
+| Painéis | Metabase Open Source |
+| Execução local | Docker Compose e comandos `make` |
+
+O Debezium Connect captura as mudanças das fontes e as publica nos tópicos Kafka. Kafka desacopla a captura dos consumidores e retém eventos temporariamente, conforme a política de retenção do broker/tópico; isso facilita o consumo e a recuperação operacional, mas não substitui o arquivo histórico. A partir do Kafka, os eventos serão arquivados no MinIO e consumidos também pelo ClickHouse para consulta e transformação. O MinIO preserva os eventos recebidos; o ClickHouse mantém uma cópia consultável para os modelos dbt. O dbt publica os conjuntos de dados consumidos pelo Metabase.
+
+```text
+PostgreSQL ─┐
+            ├─ Debezium Connect (CDC) ─ Kafka ─┬─ consumidor Python ─ MinIO (arquivo bruto)
+MySQL ──────┘                                  └─ ClickHouse (bruto consultável)
+                                                              │
+                                                         dbt Core
+                                                              │
+                                                ClickHouse (publicação)
+                                                              │
+                                                          Metabase
+```
+
+### Cenário de dados sintéticos
+
+- **MySQL:** tabela `customers` com `customer_id`, `tenant_id`, `display_name`, `email`, `created_at` e `updated_at`. `email` existe apenas para validar que a captura o exclui.
+- **PostgreSQL:** tabela `orders` com `order_id`, `tenant_id`, `customer_id`, `status`, `total_amount`, `created_at` e `updated_at`.
+- Os dados seed devem conter pelo menos dois tenants, clientes e pedidos em diferentes estados. Devem permitir demonstrar inserção, atualização e exclusão.
+- Os identificadores e valores são fictícios. Nenhum dado pessoal real deve ser usado.
+- A métrica principal publicada será o valor de pedidos com status `paid`, agrupado por tenant e dia de criação. O filtro e a definição da métrica não podem variar entre consumidores.
+- A coluna `tenant_id` é obrigatória nas tabelas publicadas. `email` não pode aparecer nos tópicos Kafka, arquivos do MinIO, tabelas brutas do ClickHouse, modelos dbt publicados ou painéis.
+
+## Epics e Cards
+
+Os cards são sequenciais: cada card deve deixar o projeto executável e validado antes do próximo começar. A stack fica local; não adicionar Airflow/Dagster ou um portal nesta versão. Para execução automatizada, usar comandos `make` ou scripts locais.
+
+### Epic 1 — Base local e sistemas de origem
+
+**Foco:** preparar a infraestrutura local e as fontes sintéticas. É um pré-requisito para a Camada 1, mas ainda não implementa o fluxo de captura entre camadas.
+
+**[OK] Card 1.1 — Estrutura inicial e Docker Compose**
+
+Preparar a estrutura do projeto para `compose/`, `sources/`, `capture/`, `warehouse/`, `transform/`, `scripts/` e `docs/`. Criar `docker-compose.yml`, `.env.example`, `.gitignore` e um `Makefile`. Não adicionar segredos ao repositório; as credenciais locais devem vir do `.env`.
+
+Nesta etapa, o Compose deve subir somente PostgreSQL e MySQL, cada um com volume nomeado, healthcheck e portas documentadas. Adicionar comandos `make up`, `make down` e `make status`. O `down` normal não deve apagar volumes; limpeza de dados deve exigir um comando separado e explícito.
+
+**Concluído quando:** `docker compose up -d` inicia os dois bancos, os healthchecks ficam saudáveis, os comandos do Makefile funcionam e as instruções para configurar `.env` estão documentadas.
+
+#### Validar o Card 1.1
+
+Pré-requisitos: Docker Engine com Docker Compose v2 e `make`. A partir desta pasta:
+
+```bash
+cp .env.example .env
+make config
+make up
+make status
+```
+
+Espere até que `postgres` e `mysql` apareçam como `healthy`. As portas ficam acessíveis apenas na máquina local: PostgreSQL em `127.0.0.1:5432` e MySQL em `127.0.0.1:3306`. Os valores podem ser alterados no `.env` se essas portas já estiverem ocupadas.
+
+Para parar os containers sem apagar os dados:
+
+```bash
+make down
+```
+
+Para apagar explicitamente os volumes e recriar os bancos do zero:
+
+```bash
+make reset CONFIRM_RESET=yes
+```
+
+O comando de reset é destrutivo para os dados locais. O Card 1.1 cobre a infraestrutura; as tabelas e os dados de exemplo pertencem ao Card 1.2.
+
+**[OK] Card 1.2 — Esquema e dados sintéticos**
+
+Criar scripts SQL versionados para as tabelas `customers` no MySQL e `orders` no PostgreSQL conforme o cenário de dados sintéticos. Incluir `tenant_id` nas duas tabelas e `email` em `customers`, pois a exclusão dessa coluna será validada depois.
+
+Criar seeds determinísticos para pelo menos dois tenants, com clientes e pedidos em estados `pending` e `paid`. Incluir comandos para aplicar e reaplicar os seeds sem duplicar registros. Não inserir regras analíticas nas tabelas de origem.
+
+**Concluído quando:** é possível consultar ambos os bancos, confirmar que os pedidos referenciam `customer_id` existentes em `customers` e obter os dados esperados após reaplicar os seeds.
+
+#### Validar o Card 1.2
+
+Com os serviços iniciados pelo Card 1.1, aplique as tabelas e os dados de exemplo:
+
+```bash
+make seed
+make validate-seeds
+```
+
+O seed cria quatro clientes e seis pedidos sintéticos distribuídos entre `tenant-alpha` e `tenant-beta`. Os clientes usam endereços de e-mail reservados em `example.invalid`. Pedidos e clientes residem em bancos distintos, portanto o vínculo por `customer_id` é validado pelo script e não por uma foreign key entre bancos.
+
+Para confirmar que reaplicar os seeds não duplica registros e restaura os valores determinísticos:
+
+```bash
+make seed
+make validate-seeds
+```
+
+O resultado esperado são três verificações `PASS`: clientes distribuídos em dois tenants, pedidos em estados `paid` e `pending`, e todos os pedidos ligados a clientes do mesmo tenant.
+
+### Epic 2 — Captura de mudanças
+
+**Camada conceitual:** 1 — Captura e proteção das origens. **Foco:** transportar mudanças das fontes e filtrar dados que não devem seguir adiante.
+
+Neste epic, Debezium Connect é o runtime que hospeda e gerencia os conectores: eles fazem o snapshot inicial e capturam alterações do WAL/binlog, publicando eventos nos tópicos Kafka. Kafka recebe e distribui esse fluxo para consumidores independentes, como o arquivador do Epic 3 e a ingestão bruta do Epic 4. Sua retenção é temporária e operacional; o histórico durável fica no MinIO, não no Kafka. O Card 2.1 prepara Kafka e Connect; os Cards 2.2 e 2.3 configuram a captura de cada fonte.
+
+**[OK] Card 2.1 — Kafka e Debezium Connect**
+
+Apache Kafka 3.9.0 roda em modo KRaft e Debezium Connect 3.0.0.Final executa como worker. Ambos compartilham a rede Docker `data-network` com PostgreSQL e MySQL. Kafka persiste seu estado em um volume nomeado; configurações, offsets e estados do Connect ficam nos tópicos internos do Kafka, com fator de replicação adequado ao broker local de nó único.
+
+As únicas portas novas publicadas no host são Kafka `127.0.0.1:29092` e a API REST do Connect `127.0.0.1:8083`; ambas podem ser alteradas no `.env`. A comunicação entre containers usa `kafka:9092`. O utilitário `scripts/connectors.py` consulta a API e registra configurações usando `PUT`, que cria ou atualiza o conector sem duplicá-lo. Nenhum conector de origem é registrado neste card; isso fica para os cards 2.2 e 2.3. Não há agendador externo.
+
+**Concluído quando:** Kafka e Connect ficam saudáveis, a API lista os plugins MySQL e PostgreSQL, os tópicos internos do worker ficam persistidos no Kafka e reiniciar os containers não exige recriar manualmente a infraestrutura.
+
+#### Validar o Card 2.1
+
+Suba os containers e aguarde até `kafka` e `connect` aparecerem como `healthy`:
+
+```bash
+make up
+make status
+make connect-status
+python3 scripts/connectors.py list
+python3 scripts/connectors.py plugins
+```
+
+O comando `plugins` deve listar `io.debezium.connector.mysql.MySqlConnector` e `io.debezium.connector.postgresql.PostgresConnector`. Para inspecionar o broker e seus tópicos internos:
+
+```bash
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+```
+
+Para registrar ou atualizar um conector quando houver uma configuração pronta, passe um arquivo JSON com as propriedades do conector (sem o campo `name`):
+
+```bash
+python3 scripts/connectors.py register <nome> <arquivo-config.json>
+python3 scripts/connectors.py show <nome>
+```
+
+Repetir `register` com o mesmo nome e configuração atualiza o mesmo recurso. Para uma porta REST diferente de `8083`, informe `--url http://localhost:<porta>`. `make down` preserva os volumes, inclusive o estado KRaft e os tópicos internos do Connect; `make reset CONFIRM_RESET=yes` remove também esses dados.
+
+**[OK] Card 2.2 — Conector CDC do PostgreSQL**
+
+Configurar o PostgreSQL para replicação lógica e criar um usuário de replicação com os privilégios mínimos necessários. Registrar um conector Debezium para a tabela `orders`, com snapshot inicial e captura das mudanças posteriores. Usar um tópico com nome previsível, por exemplo `cdc.public.orders`.
+
+O PostgreSQL usa `wal_level=logical`, quatro emissores WAL e quatro slots de replicação. A role dedicada tem `LOGIN`, `REPLICATION` e acesso de leitura somente à tabela publicada. O connector usa uma publication previamente criada e restrita à tabela `public.orders`, além de um slot lógico persistente. O tópico deve ser criado explicitamente antes do registro, pois a criação automática de tópicos do broker está desabilitada. Configurações do connector ficam em `capture/connectors/postgres-orders.json`; credenciais são resolvidas do ambiente do Compose e não ficam nos arquivos versionados. O consumidor recebe o envelope Debezium em JSON sem schema wrapper, preservando as operações de snapshot, criação, atualização e exclusão.
+
+**Concluído quando:** o snapshot inicial publica os pedidos; inserir, atualizar e excluir um pedido na origem produz eventos correspondentes no tópico; o status do conector pode ser inspecionado por script.
+
+#### Validar o Card 2.2
+
+Na primeira execução, com `.env` configurado, aplique schema e seeds antes de habilitar o connector:
+
+```bash
+make up
+make seed
+make register-postgres-cdc
+python3 scripts/connectors.py show postgresql-orders
+```
+
+O status do connector e da task deve ser `RUNNING`. Na primeira execução, o tópico `cdc.public.orders` recebe seis eventos `op: "r"` do snapshot inicial:
+
+```bash
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.public.orders \
+  --from-beginning \
+  --max-messages 6 \
+  --property print.key=true \
+  --property print.value=true
+```
+
+Para validar as mudanças incrementais, guarde o offset atual antes das alterações:
+
+```bash
+OFFSET=$(docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-get-offsets.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.public.orders \
+  --time -1 | cut -d: -f3)
+```
+
+Insira, atualize e exclua um pedido de teste:
+
+```bash
+docker compose -p data-foundation exec -T postgres sh -ec \
+  'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' <<'SQL'
+INSERT INTO orders (order_id, tenant_id, customer_id, status, total_amount, created_at, updated_at)
+VALUES (5999, 'tenant-alpha', 1001, 'pending', 12.34, '2026-02-05 10:00:00+00', '2026-02-05 10:00:00+00');
+
+UPDATE orders SET status = 'paid', updated_at = '2026-02-05 10:05:00+00' WHERE order_id = 5999;
+DELETE FROM orders WHERE order_id = 5999;
+SQL
+```
+
+Leia os quatro registros publicados desde o offset salvo — insert, update, delete e tombstone — e confira `op: "c"`, `op: "u"` e `op: "d"`:
+
+```bash
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.public.orders \
+  --partition 0 \
+  --offset "$OFFSET" \
+  --max-messages 4 \
+  --property print.key=true \
+  --property print.value=true
+```
+
+O connector mantém o slot e seus offsets ao reiniciar; reexecutar `make register-postgres-cdc` reaplica a mesma configuração sem criar outro connector. O comando `make configure-postgres-cdc` também pode ser repetido com segurança. Não execute `make seed` após iniciar a captura, a menos que queira que os upserts dos dados de exemplo apareçam como eventos de atualização. O slot de replicação mantém WAL enquanto o connector está parado; não deixe o connector pausado por longos períodos em um ambiente com pouco espaço em disco.
+
+**[OK] Card 2.3 — Conector CDC do MySQL e minimização**
+
+O MySQL 8.4.4 grava o binlog em formato `ROW`, com imagem completa das linhas e retenção de sete dias. O script `scripts/configure_mysql_cdc.py` cria/atualiza o usuário CDC sem colocar a senha em arquivos SQL versionados; ele recebe somente leitura e lock na base de origem, além dos privilégios globais exigidos pelo snapshot e pela replicação. `make register-mysql-cdc` cria os tópicos necessários e registra o conector `mysql-customers`.
+
+O conector captura somente `foundation_source.customers` e publica em `cdc.foundation_source.customers`. A allowlist `column.include.list` inclui `customer_id`, `tenant_id`, `display_name`, `created_at` e `updated_at`; `email` continua na origem, mas não é incluído nos eventos de dados. Não há transformação de negócio no connector. O tópico `schema-history-foundation-mysql`, com uma partição, é interno ao Debezium; a emissão de eventos de alteração de schema está desabilitada.
+
+**Concluído quando:** snapshot, inserções, atualizações e exclusões de clientes chegam ao tópico; a busca por `email` nas mensagens consumidas não encontra valores; os conectores continuam saudáveis após reinício do Connect.
+
+#### Validar o Card 2.3
+
+Na primeira execução, aplique schema e seeds antes de registrar o conector:
+
+```bash
+make up
+make seed
+make register-mysql-cdc
+python3 scripts/connectors.py show mysql-customers
+```
+
+O status do connector e da task deve ser `RUNNING`. O snapshot inicial publica quatro eventos `op: "r"` em `cdc.foundation_source.customers`:
+
+```bash
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.foundation_source.customers \
+  --from-beginning \
+  --max-messages 4 \
+  --property print.key=false
+```
+
+Confira que cada campo `after` contém somente `customer_id`, `tenant_id`, `display_name`, `created_at` e `updated_at`; nenhum evento deve conter `email`.
+
+Para testar insert, update e delete sem alterar os registros dos seeds, guarde o offset atual:
+
+```bash
+OFFSET=$(docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-get-offsets.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.foundation_source.customers \
+  --time -1 | cut -d: -f3)
+```
+
+Crie um cliente de teste, altere-o e remova-o:
+
+```bash
+docker compose -p data-foundation exec -T mysql sh -ec \
+  'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --user="$MYSQL_USER" --database="$MYSQL_DATABASE"' <<'SQL'
+INSERT INTO customers (customer_id, tenant_id, display_name, email, created_at, updated_at)
+VALUES (9001, 'tenant-alpha', 'Cliente CDC Teste', 'cdc-test@example.invalid', '2026-03-01 09:00:00.000000', '2026-03-01 09:00:00.000000');
+UPDATE customers SET display_name = 'Cliente CDC Atualizado', updated_at = '2026-03-01 09:05:00.000000' WHERE customer_id = 9001;
+DELETE FROM customers WHERE customer_id = 9001;
+SQL
+```
+
+Leia os três eventos de mudança e o tombstone de exclusão a partir do offset guardado:
+
+```bash
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:9092 \
+  --topic cdc.foundation_source.customers \
+  --partition 0 \
+  --offset "$OFFSET" \
+  --max-messages 4 \
+  --property print.key=false
+```
+
+Confirme as operações `op: "c"`, `op: "u"` e `op: "d"` e que nenhum dos quatro registros contém `email`. Para verificar a recuperação após reinício do Connect:
+
+```bash
+docker compose -p data-foundation restart connect
+python3 scripts/connectors.py show mysql-customers
+python3 scripts/connectors.py show postgresql-orders
+```
+
+Ambos os connectors e suas tasks devem voltar ao estado `RUNNING`. Evite reaplicar `make seed` depois de iniciar os connectors, a menos que queira publicar as atualizações dos registros de exemplo como eventos CDC.
+
+### Epic 3 — Preservação do bruto
+
+**Camada conceitual:** 2 — Preservação dos dados brutos e do histórico. **Foco:** arquivar os eventos recebidos de forma rastreável e permitir recuperação/reprocessamento.
+
+**[ ] Card 3.1 — MinIO e convenção de arquivamento**
+
+Adicionar MinIO ao Compose com volume persistente, credenciais locais vindas do `.env` e bucket `raw`. Criar um script idempotente para garantir que o bucket exista e documentar como acessá-lo localmente.
+
+Definir o caminho dos objetos para identificar origem, tópico, partição e faixa de offsets, por exemplo `raw/<origem>/<topico>/partition=<n>/offsets=<inicio>-<fim>.jsonl.gz`. Os objetos são imutáveis: um reprocessamento não pode sobrescrever silenciosamente um arquivo já arquivado.
+
+**Concluído quando:** MinIO fica saudável, o bucket é criado automaticamente e os dados permanecem após reiniciar o container.
+
+**[ ] Card 3.2 — Arquivador Kafka para MinIO**
+
+Implementar um consumidor Python usando `confluent-kafka` e `boto3`, incluindo Dockerfile e serviço no Compose. Ele deve consumir os tópicos CDC, agrupar eventos em lotes limitados, serializar cada evento completo como JSON Lines e gravar lotes comprimidos em MinIO.
+
+O nome do objeto deve permitir identificar a faixa de offsets. Confirmar offsets do Kafka somente depois que o objeto correspondente tiver sido gravado com sucesso. Um retry pode gerar uma tentativa de gravação repetida, mas não pode perder eventos nem substituir um objeto com conteúdo diferente. Registrar em logs tópico, partição, faixa de offsets e resultado da gravação, sem imprimir payloads sensíveis.
+
+**Concluído quando:** eventos de ambos os tópicos aparecem no bucket com os envelopes preservados; parar e reiniciar o arquivador não perde eventos; nenhum objeto contém a coluna `email`.
+
+**[ ] Card 3.3 — Inspeção e validação do arquivo**
+
+Criar comandos para listar arquivos arquivados, ler um objeto e contar eventos por origem, tópico, partição, faixa de offsets e operação. Validar que os objetos podem ser lidos e descomprimidos e que cada linha contém um evento JSON válido com os metadados esperados.
+
+Não consultar os bancos de origem durante a inspeção. Não apagar nem alterar os arquivos de origem.
+
+**Concluído quando:** é possível reconstruir a quantidade de eventos arquivados e detectar um arquivo inválido sem conexão com PostgreSQL ou MySQL.
+
+### Epic 4 — Área bruta consultável no ClickHouse
+
+**Camada conceitual:** 2 — Preservação dos dados brutos e do histórico. **Foco:** manter uma cópia bruta consultável para as transformações posteriores, sem substituir o arquivo histórico.
+
+**[ ] Card 4.1 — ClickHouse e tabela de eventos brutos**
+
+Adicionar ClickHouse ao Compose com volume persistente, healthcheck e credenciais locais. Criar um database `raw` e uma tabela append-only para registrar a mensagem CDC completa, tópico, partição, offset e horário de ingestão.
+
+A tabela deve permitir identificar duplicatas por tópico, partição e offset, sem descartar o envelope original. Não armazenar campos que foram excluídos na captura.
+
+**Concluído quando:** o ClickHouse fica saudável, a tabela bruta pode ser consultada e um evento de teste pode ser inserido e recuperado sem alteração do JSON original.
+
+**[ ] Card 4.2 — Integração Kafka com ClickHouse**
+
+Configurar no ClickHouse uma tabela de consumo Kafka e uma materialized view que persista as mensagens CDC na tabela `raw` criada no card anterior. A tabela deve consumir os tópicos de clientes e pedidos e guardar os metadados Kafka necessários para rastreabilidade.
+
+Usar um grupo de consumidores Kafka exclusivo para o ClickHouse, diferente do grupo do arquivador MinIO. Documentar como verificar o lag e como reiniciar o consumo. A tabela de consumo deve ser apenas o transporte; não aplicar regras de negócio nela.
+
+**Concluído quando:** após o snapshot, os eventos aparecem tanto no ClickHouse quanto no MinIO; uma nova alteração na origem chega aos dois destinos; tópico, partição e offset permitem rastrear um evento.
+
+**[ ] Card 4.3 — Replay do MinIO para uma área analítica isolada**
+
+Criar um comando Python que leia objetos selecionados do MinIO e insira seus eventos em uma tabela ClickHouse de replay separada da tabela alimentada continuamente por Kafka. A tabela de replay deve ter uma chave que permita deduplicar pela combinação tópico, partição e offset, inclusive após reinicialização. O comando não pode consultar PostgreSQL/MySQL, publicar novamente nos tópicos de origem nem alterar os objetos arquivados.
+
+Registrar os objetos processados. Permitir escolher um destino de teste para que o replay não misture dados reprocessados com o fluxo ativo.
+
+**Concluído quando:** é possível reconstruir os eventos de um conjunto escolhido de objetos em um destino vazio, repetir o mesmo comando sem duplicar registros e obter a mesma quantidade de eventos que consta no arquivo.
+
+### Epic 5 — Transformação e publicação com dbt
+
+**Camada conceitual:** 3 — Transformação e publicação. **Foco:** aplicar definições explícitas de negócio e publicar conjuntos estáveis para consumo.
+
+**[ ] Card 5.1 — Projeto dbt e conexão com ClickHouse**
+
+Criar um projeto dbt Core usando `dbt-clickhouse`, com configurações por variável de ambiente e arquivos de exemplo sem credenciais reais. Declarar a tabela `raw` como fonte dbt e separar os modelos em `staging`, `business` e `published`. Permitir selecionar por configuração a fonte normal ou a fonte de replay, sem duplicar os modelos de transformação.
+
+Adicionar comandos documentados para validar a conexão e compilar os modelos. O dbt deve conectar apenas ao ClickHouse; não ler diretamente os bancos transacionais.
+
+**Concluído quando:** `dbt debug` conecta ao ClickHouse, `dbt compile` conclui e a fonte `raw` aparece no catálogo do projeto dbt.
+
+**[ ] Card 5.2 — Estado atual de clientes e pedidos**
+
+Criar modelos de staging para interpretar os envelopes CDC de `customers` e `orders`. Para cada chave de origem, calcular o estado mais recente usando o horário da mudança e os metadados de partição/offset como desempate. Snapshot deve ser tratado como estado inicial; eventos de exclusão devem remover o registro do estado atual.
+
+Normalizar tipos e nomes de campos. Não propagar `email` nem outros campos não necessários. Manter `tenant_id` para permitir validações e consumo isolado.
+
+**Concluído quando:** os modelos representam o estado atual após snapshot, inserção, atualização e exclusão; cada chave tem no máximo um registro ativo; nenhuma consulta dos modelos encontra `email`.
+
+**[ ] Card 5.3 — Modelo de negócio e contrato publicado**
+
+Criar um modelo de negócio que combine clientes e pedidos pelas chaves definidas no cenário. Publicar uma tabela `published.daily_paid_orders` com o grão de uma linha por `tenant_id` e dia de criação do pedido, contendo contagem de pedidos pagos e soma de `total_amount`.
+
+Definir no próprio projeto dbt a descrição dos campos e a regra da métrica: somente pedidos no estado atual `paid` entram nos indicadores; o dia é derivado de `created_at`. O modelo publicado deve conter `tenant_id` e apenas colunas necessárias ao consumo.
+
+**Concluído quando:** a métrica calculada corresponde aos dados seed conhecidos, uma alteração de status reflete no indicador após rodar dbt e o schema publicado não contém dados pessoais desnecessários.
+
+**[ ] Card 5.4 — Testes de qualidade e contrato**
+
+Adicionar testes dbt para exigir `tenant_id`, datas e métricas não nulas; unicidade da chave do grão publicado (`tenant_id` + dia); valores de status aceitos no staging; e consistência entre pedidos e clientes quando aplicável.
+
+Adicionar uma validação explícita que falhe se `tenant_id` estiver ausente no conjunto publicado. Documentar os testes executados com `dbt test` e garantir que uma falha retorne código de saída diferente de zero.
+
+**Concluído quando:** os testes passam com os dados seed; remover ou corromper um campo obrigatório faz a validação falhar com mensagem que identifica o modelo e a regra violada.
+
+### Epic 6 — Consumo analítico e isolamento
+
+**Camada conceitual:** 4 — Consumo analítico. **Foco:** disponibilizar os dados publicados a pessoas e aplicações, aplicando também as preocupações transversais de acesso e isolamento entre clientes.
+
+**[ ] Card 6.1 — Metabase e painel interno**
+
+Adicionar Metabase Open Source ao Compose com armazenamento persistente para sua configuração. Conectar o Metabase ao ClickHouse usando um usuário somente leitura com acesso apenas aos objetos `published`.
+
+Criar um painel de demonstração com contagem de pedidos pagos e valor total por dia, com filtro por tenant. O painel deve consultar os modelos publicados, não reconstruir regras de negócio em expressões próprias.
+
+**Concluído quando:** o painel abre localmente, apresenta os valores esperados e o usuário de conexão não consegue ler `raw` nem alterar dados no ClickHouse.
+
+**[ ] Card 6.2 — Validação de isolamento entre tenants**
+
+Criar no ClickHouse papéis/usuários de demonstração por tenant e políticas de linha que restrinjam consultas à respectiva `tenant_id`. Validar cada usuário diretamente no ClickHouse com consultas que tentem acessar registros de ambos os tenants.
+
+Manter o usuário do Metabase como consumidor interno de leitura da área publicada. Documentar que o protótipo não implementa login de cliente nem autoriza acesso externo; a validação de isolamento deste card é feita no motor analítico.
+
+**Concluído quando:** cada usuário de teste só enxerga as linhas do tenant permitido, consultas sem tenant não expõem dados de outro tenant para esses usuários e as políticas são reproduzíveis após reinício do ClickHouse.
+
+### Epic 7 — Operação local e validação ponta a ponta
+
+**Foco transversal:** operar e validar a integração das Camadas 1–4 em conjunto; este epic não representa uma camada de dados específica.
+
+**[ ] Card 7.1 — Comandos operacionais e ordem de execução**
+
+Completar o `Makefile` com comandos para subir e verificar a stack, aplicar seeds, registrar/verificar conectores, iniciar o arquivador, executar `dbt build` e executar a validação ponta a ponta. Cada comando deve falhar explicitamente e retornar código diferente de zero quando uma dependência ou etapa falhar.
+
+Documentar a ordem de primeira execução e de execução diária. Não adicionar scheduler nesta etapa: a captura CDC é contínua; o arquivamento roda como consumidor local; dbt é acionado sob demanda.
+
+**Concluído quando:** uma pessoa consegue seguir apenas os comandos e instruções do README para subir a stack, processar os dados e consultar o painel, sem configurar serviços externos.
+
+**[ ] Card 7.2 — Validação ponta a ponta**
+
+Criar `scripts/validate_e2e.py` para validar, com dados sintéticos:
+
+1. snapshot inicial de clientes e pedidos;
+2. presença de eventos no Kafka, no arquivo bruto do MinIO e na tabela bruta do ClickHouse;
+3. ausência de `email` em todos os destinos analíticos;
+4. execução de `dbt build` e sucesso dos testes;
+5. publicação dos indicadores esperados para cada tenant;
+6. isolamento das consultas usando os usuários de teste;
+7. atualização do indicador após alterar um pedido na origem.
+
+O script deve imprimir resultado `PASS`/`FAIL` por etapa e encerrar com erro se qualquer requisito falhar. Usar apenas os dados seed; não depender de serviços na internet.
+
+**Concluído quando:** a validação passa desde uma stack recém-iniciada e identifica claramente em qual camada ocorreu uma falha.
+
+**[ ] Card 7.3 — Falhas, recuperação e reconstrução**
+
+Documentar e testar cenários de recuperação: reiniciar Kafka Connect, parar e retomar o arquivador, parar e retomar o ClickHouse e executar novamente dbt após corrigir um modelo. Validar que offsets não confirmados sejam reprocessados e que duplicatas não alterem os resultados publicados.
+
+Usar o comando de replay do card 4.3 para reconstruir a tabela bruta do ClickHouse em um destino de teste, sem consultar as fontes. Executar dbt nesse destino e comparar a saída publicada reconstruída com a saída anterior.
+
+**Concluído quando:** cada cenário tem um comando reproduzível, não perde alterações já capturadas, mantém os dados brutos imutáveis e produz o mesmo resultado analítico após reconstrução.

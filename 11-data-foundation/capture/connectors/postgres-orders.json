@@ -1,0 +1,20 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "tasks.max": "1",
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.user": "${POSTGRES_CDC_USER}",
+  "database.password": "${POSTGRES_CDC_PASSWORD}",
+  "database.dbname": "${POSTGRES_DB}",
+  "topic.prefix": "cdc",
+  "plugin.name": "pgoutput",
+  "slot.name": "foundation_orders_slot",
+  "publication.name": "foundation_orders_publication",
+  "publication.autocreate.mode": "disabled",
+  "snapshot.mode": "initial",
+  "schema.include.list": "public",
+  "table.include.list": "public.orders",
+  "include.schema.changes": "false",
+  "tombstones.on.delete": "true",
+  "decimal.handling.mode": "string"
+}

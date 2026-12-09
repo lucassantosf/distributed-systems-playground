@@ -53,6 +53,15 @@ Plataforma central de observabilidade com os três pilares — **Métricas**, **
 
 ---
 
+### 11 — Data Foundation
+Protótipo local de uma fundação de dados com PostgreSQL, MySQL, Debezium, Kafka, MinIO, ClickHouse, dbt Core e Metabase.
+
+O README descreve o problema, as camadas e uma sequência de epics e cards para implementar e validar incrementalmente o fluxo, da captura CDC e preservação do bruto até transformação, publicação, consumo e isolamento entre clientes.
+
+Veja a [documentação do projeto 11](./11-data-foundation/README.md).
+
+---
+
 ## Fio condutor
 
 Os projetos não são isolados. Um mesmo domínio (pedidos / e-commerce) reaparece em vários deles, e alguns se integram diretamente — o chat (02) e o Kafka (05) se conectam à plataforma de observabilidade (06); o CQRS (04) evolui naturalmente a partir dos eventos do projeto 01; o projeto 05 retoma o mesmo cenário de pedidos com uma infraestrutura de streaming mais robusta.
