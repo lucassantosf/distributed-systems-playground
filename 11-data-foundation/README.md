@@ -398,29 +398,128 @@ Ambos os connectors e suas tasks devem voltar ao estado `RUNNING`. Evite reaplic
 
 **Camada conceitual:** 2 — Preservação dos dados brutos e do histórico. **Foco:** arquivar os eventos recebidos de forma rastreável e permitir recuperação/reprocessamento.
 
-**[ ] Card 3.1 — MinIO e convenção de arquivamento**
+Esta camada transforma o fluxo temporário do Kafka em um arquivo bruto que pode ser consultado e relido sem acessar novamente os bancos de origem. O **MinIO** fornece armazenamento local de objetos compatível com a API S3: é usado para guardar os lotes de eventos com seus envelopes originais e metadados, em vez de manter o histórico apenas sujeito à retenção do Kafka. O volume Docker mantém esses objetos quando os containers são recriados, mas, por estar na mesma máquina, não protege contra falha ou perda do disco.
 
-Adicionar MinIO ao Compose com volume persistente, credenciais locais vindas do `.env` e bucket `raw`. Criar um script idempotente para garantir que o bucket exista e documentar como acessá-lo localmente.
+O **arquivador em Python** é o consumidor entre Kafka e MinIO. `confluent-kafka` lê os tópicos CDC e seus offsets; `boto3` grava os objetos no MinIO. Ele agrupa eventos em lotes, preserva cada evento completo como JSON Lines comprimido (`.jsonl.gz`) e registra no caminho do objeto origem, tópico, partição e faixa de offsets. Não aplica regras de negócio nem transforma o conteúdo: essa responsabilidade fica na Camada 3. O arquivador só confirma os offsets Kafka depois de gravar o objeto com sucesso, para evitar avançar o consumo antes de preservar os dados.
+
+**[OK] Card 3.1 — MinIO e convenção de arquivamento**
+
+Adicionar MinIO ao Compose com volume persistente, credenciais locais vindas do `.env` e bucket `raw`. O MinIO representa o armazenamento de objetos no protótipo; o bucket separa e organiza os arquivos brutos. O serviço de inicialização usa MinIO Client e `scripts/create_raw_bucket.sh` para garantir idempotentemente que o bucket exista, tanto ao executar `make up` quanto com `make create-raw-bucket`.
 
 Definir o caminho dos objetos para identificar origem, tópico, partição e faixa de offsets, por exemplo `raw/<origem>/<topico>/partition=<n>/offsets=<inicio>-<fim>.jsonl.gz`. Os objetos são imutáveis: um reprocessamento não pode sobrescrever silenciosamente um arquivo já arquivado.
 
-**Concluído quando:** MinIO fica saudável, o bucket é criado automaticamente e os dados permanecem após reiniciar o container.
+**Concluído quando:** MinIO fica saudável, o bucket é criado automaticamente, pode ser acessado localmente pela API S3 em `http://localhost:9000` e pelo console em `http://localhost:9001`, e os dados permanecem após reiniciar o container. As portas podem ser alteradas no `.env`; a persistência local não protege contra perda do disco.
 
-**[ ] Card 3.2 — Arquivador Kafka para MinIO**
+**Nota sobre as imagens:** as imagens públicas oficiais do MinIO Community não estão disponíveis para pull anônimo neste ambiente. Para manter o protótipo local sem custo, o Compose usa as imagens Bitnami legadas do servidor e do MinIO Client com tags fixas. Elas não recebem manutenção; são adequadas apenas para este protótipo e não devem ser promovidas a produção.
 
-Implementar um consumidor Python usando `confluent-kafka` e `boto3`, incluindo Dockerfile e serviço no Compose. Ele deve consumir os tópicos CDC, agrupar eventos em lotes limitados, serializar cada evento completo como JSON Lines e gravar lotes comprimidos em MinIO.
+#### Validar o Card 3.1
 
-O nome do objeto deve permitir identificar a faixa de offsets. Confirmar offsets do Kafka somente depois que o objeto correspondente tiver sido gravado com sucesso. Um retry pode gerar uma tentativa de gravação repetida, mas não pode perder eventos nem substituir um objeto com conteúdo diferente. Registrar em logs tópico, partição, faixa de offsets e resultado da gravação, sem imprimir payloads sensíveis.
+Configure as credenciais locais (não reutilize em outros ambientes) e suba a stack. `make up` também cria o bucket:
+
+```bash
+cp .env.example .env
+make config
+make up
+make status
+make create-raw-bucket
+```
+
+O serviço `minio` deve aparecer como `healthy`. O bucket `raw` é criado por `make up`; repetir `make create-raw-bucket` confirma que a operação é idempotente. Acesse o console em `http://localhost:9001` usando `MINIO_ROOT_USER` e `MINIO_ROOT_PASSWORD` do `.env`, ou liste o bucket com o MinIO Client:
+
+```bash
+docker compose -p data-foundation --env-file .env run --rm \
+  --entrypoint /bin/sh minio-client -ec \
+  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls local'
+```
+
+Para validar que o volume preserva objetos ao reiniciar o container:
+
+```bash
+docker compose -p data-foundation --env-file .env run --rm \
+  --entrypoint /bin/sh minio-client -ec \
+  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && printf "persistente\n" | mc pipe local/raw/card-3.1-check.txt'
+docker compose -p data-foundation --env-file .env restart minio
+make status
+docker compose -p data-foundation --env-file .env run --rm \
+  --entrypoint /bin/sh minio-client -ec \
+  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc cat local/raw/card-3.1-check.txt && mc rm local/raw/card-3.1-check.txt'
+```
+
+`make down` preserva o volume `minio_data`; `make reset CONFIRM_RESET=yes` remove esse volume junto com os demais dados locais.
+
+**[OK] Card 3.2 — Arquivador Kafka para MinIO**
+
+O serviço `archiver` roda em Python 3.12 e usa `confluent-kafka` para consumir os tópicos `cdc.public.orders` e `cdc.foundation_source.customers`, e `boto3` para gravar no bucket `raw` via API S3 do MinIO. Ele usa um grupo Kafka próprio (`foundation-minio-archiver`) e começa em `earliest` para arquivar o backlog na primeira execução. O serviço fica no perfil Compose `capture` e é iniciado separadamente para não consumir dados antes da configuração dos conectores.
+
+Cada lote é limitado por quantidade de mensagens, bytes serializados ou tempo. O objeto contém uma linha JSON por mensagem, com o envelope Debezium completo e metadados Kafka (tópico, partição, offset, timestamp, chave, headers e indicação de tombstone). O objeto é gzip (`.jsonl.gz`) e seu caminho no bucket é `raw/<origem>/<topico>/partition=<n>/offsets=<inicio>-<fim>.jsonl.gz`; como `raw` é o bucket, a chave dentro dele começa pela origem. O arquivador não aplica regras de negócio nem altera o conteúdo dos eventos.
+
+O consumidor desabilita o commit automático e só confirma o offset após a gravação do objeto. A entrega é *at-least-once*: se o processo cair depois do upload e antes do commit, o lote pode ser tentado novamente. A chave determinística e a gravação condicional impedem substituir silenciosamente um objeto; uma tentativa repetida com conteúdo diferente falha explicitamente. Como o tamanho do lote pode mudar num replay, eventos podem aparecer em mais de um objeto; tópico, partição e offset permitem deduplicá-los posteriormente. Os logs registram tópico, partição, faixa de offsets, quantidade e resultado, nunca o payload.
 
 **Concluído quando:** eventos de ambos os tópicos aparecem no bucket com os envelopes preservados; parar e reiniciar o arquivador não perde eventos; nenhum objeto contém a coluna `email`.
 
-**[ ] Card 3.3 — Inspeção e validação do arquivo**
+#### Validar o Card 3.2
 
-Criar comandos para listar arquivos arquivados, ler um objeto e contar eventos por origem, tópico, partição, faixa de offsets e operação. Validar que os objetos podem ser lidos e descomprimidos e que cada linha contém um evento JSON válido com os metadados esperados.
+Execute os testes unitários e inicie o consumidor depois que os conectores estiverem `RUNNING`:
 
-Não consultar os bancos de origem durante a inspeção. Não apagar nem alterar os arquivos de origem.
+```bash
+make test-archiver
+make start-archiver
+docker compose -p data-foundation --env-file .env --profile capture logs --tail 50 archiver
+```
+
+Os logs devem mostrar lotes gravados de ambos os tópicos. Liste os objetos e confira os offsets confirmados pelo grupo dedicado:
+
+```bash
+docker compose -p data-foundation --env-file .env run --rm \
+  --entrypoint /bin/sh minio-client -ec \
+  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc find local/raw'
+
+docker compose -p data-foundation exec -T kafka \
+  /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server kafka:9092 \
+  --describe \
+  --group foundation-minio-archiver
+```
+
+Para verificar que os arquivos são JSON Lines válidos e que nenhum contém `email`:
+
+```bash
+set -o pipefail
+docker compose -p data-foundation --env-file .env run --rm \
+  --entrypoint /bin/sh minio-client -ec \
+  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc find local/raw --name "*.jsonl.gz" | while IFS= read -r object; do mc cat "$object" | gzip -dc; done' |
+python3 -c 'import json,sys; events=[json.loads(line) for line in sys.stdin if line.strip()]; topics={event["kafka"]["topic"] for event in events}; assert topics >= {"cdc.public.orders","cdc.foundation_source.customers"}; assert all("email" not in json.dumps(event).lower() for event in events); print(f"PASS: {len(events)} eventos JSON válidos dos dois tópicos e sem email.")'
+```
+
+Para comprovar a retomada após uma parada, use `make stop-archiver`, gere uma alteração de teste nas duas fontes como nos Cards 2.2 e 2.3, e execute `make start-archiver`. O grupo deve alcançar os novos offsets e os objetos correspondentes devem aparecer no MinIO. O arquivador permanece ativo até ser parado; `make down` também o remove junto com os demais containers.
+
+**[OK] Card 3.3 — Inspeção e validação do arquivo**
+
+O script `capture/archiver/inspect_archive.py` lê somente o bucket MinIO; não consulta PostgreSQL/MySQL e não altera nem exclui objetos. Os comandos `make archive-list`, `make archive-read OBJECT=<chave>`, `make archive-report` e `make archive-validate` permitem listar objetos, exibir um arquivo descomprimido, contar eventos por origem/tópico/partição/faixa de offsets/operação e validar a integridade.
+
+O relatório em JSON Lines inclui os limites de offsets e a contagem por operação para cada objeto. A validação verifica o caminho, a integridade gzip, cada linha JSON, os metadados Kafka e a correspondência entre tópico/partição/offsets do conteúdo e o nome do objeto. Um objeto inválido é reportado explicitamente e faz o comando terminar com código diferente de zero.
 
 **Concluído quando:** é possível reconstruir a quantidade de eventos arquivados e detectar um arquivo inválido sem conexão com PostgreSQL ou MySQL.
+
+#### Validar o Card 3.3
+
+Com o MinIO iniciado e pelo menos um lote arquivado:
+
+```bash
+make archive-list
+make archive-report
+make archive-validate
+```
+
+`archive-list` mostra chave e tamanho de cada objeto. `archive-report` imprime uma linha JSON por objeto e operação, com origem, tópico, partição, faixa de offsets e quantidade; a última linha resume objetos e eventos.
+
+Para ler um objeto, copie uma chave retornada por `make archive-list`:
+
+```bash
+make archive-read OBJECT=postgres/cdc.public.orders/partition=0/offsets=0-29.jsonl.gz
+```
+
+O comando descomprime o `.jsonl.gz` no terminal sem modificar o objeto. `make archive-validate` deve terminar com `PASS`; se um arquivo estiver corrompido, tiver JSON inválido ou metadados inconsistentes, mostrará o objeto e a causa e retornará erro.
 
 ### Epic 4 — Área bruta consultável no ClickHouse
 

@@ -5,7 +5,7 @@ PROJECT_NAME ?= data-foundation
 COMPOSE ?= docker compose -p $(PROJECT_NAME)
 ENV_FILE := .env
 
-.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc
+.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate
 
 help:
 	@printf '%s\n' \
@@ -22,6 +22,15 @@ help:
 		'  make configure-mysql-cdc    Criar usuário CDC com privilégios limitados' \
 		'  make create-mysql-topics    Criar os tópicos CDC e de histórico de schema' \
 		'  make register-mysql-cdc     Registrar/atualizar o conector Debezium de clientes' \
+		'  make create-raw-bucket      Garantir que o bucket raw exista no MinIO' \
+		'  make build-archiver         Construir a imagem do arquivador e ferramentas' \
+		'  make start-archiver         Iniciar o consumidor Kafka que arquiva no MinIO' \
+		'  make stop-archiver          Parar o consumidor de arquivamento' \
+		'  make test-archiver          Executar os testes automatizados do arquivador' \
+		'  make archive-list           Listar objetos arquivados no MinIO' \
+		'  make archive-read OBJECT=... Descomprimir e exibir um objeto' \
+		'  make archive-report         Contar eventos por origem, offsets e operação' \
+		'  make archive-validate       Validar gzip, JSON Lines e metadados' \
 		'  make down                   Parar e remover containers (preserva volumes)' \
 		'  make reset CONFIRM_RESET=yes  Remover containers e todos os volumes de dados'
 
@@ -37,6 +46,7 @@ config: check-env
 
 up: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" up -d
+	@PROJECT_NAME="$(PROJECT_NAME)" ENV_FILE="$(ENV_FILE)" sh scripts/create_raw_bucket.sh
 
 down: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" down
@@ -76,9 +86,41 @@ create-mysql-topics: check-env
 register-mysql-cdc: check-env configure-mysql-cdc create-mysql-topics
 	@python3 scripts/connectors.py --env-file "$(ENV_FILE)" --project-name "$(PROJECT_NAME)" register mysql-customers capture/connectors/mysql-customers.json
 
+create-raw-bucket: check-env
+	@PROJECT_NAME="$(PROJECT_NAME)" ENV_FILE="$(ENV_FILE)" sh scripts/create_raw_bucket.sh
+
+build-archiver: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture build archiver
+
+start-archiver: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture up -d --build archiver
+
+stop-archiver: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture stop archiver
+
+test-archiver: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture build archiver
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver -m unittest discover -s /app/tests
+
+archive-list: check-env build-archiver
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver /app/inspect_archive.py list
+
+archive-read: check-env build-archiver
+	@if [ -z "$(OBJECT)" ]; then \
+		printf 'Informe a chave do objeto: make archive-read OBJECT=<chave>\n' >&2; \
+		exit 1; \
+	fi
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver /app/inspect_archive.py read "$(OBJECT)"
+
+archive-report: check-env build-archiver
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver /app/inspect_archive.py report
+
+archive-validate: check-env build-archiver
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver /app/inspect_archive.py validate
+
 reset: check-env
 	@if [ "$(CONFIRM_RESET)" != "yes" ]; then \
-		printf 'Isso apagará os dados locais dos bancos e do Kafka. Confirme com: make reset CONFIRM_RESET=yes\n' >&2; \
+		printf 'Isso apagará os dados locais dos bancos, Kafka e MinIO. Confirme com: make reset CONFIRM_RESET=yes\n' >&2; \
 		exit 1; \
 	fi
 	@$(COMPOSE) --env-file "$(ENV_FILE)" down --volumes --remove-orphans

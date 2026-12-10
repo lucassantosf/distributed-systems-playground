@@ -131,10 +131,90 @@ services:
       start_period: 40s
     restart: unless-stopped
 
+  minio:
+    image: bitnamilegacy/minio:2025.4.22-debian-12-r0
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-foundation_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-foundation_minio_local_only}
+    command:
+      - server
+      - /bitnami/minio/data
+      - --console-address
+      - ":9001"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/bitnami/minio/data
+    networks:
+      - data-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  minio-client:
+    image: bitnamilegacy/minio-client:2025.4.16-debian-12-r0
+    profiles:
+      - tools
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          if mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1 &&
+             mc ready local >/dev/null 2>&1; then
+            mc mb --ignore-existing local/raw
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "MinIO não ficou pronto a tempo de inicializar o bucket raw." >&2
+        exit 1
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-foundation_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-foundation_minio_local_only}
+    networks:
+      - data-network
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  archiver:
+    build:
+      context: ./capture/archiver
+      dockerfile: Dockerfile
+    profiles:
+      - capture
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_GROUP_ID: ${ARCHIVER_KAFKA_GROUP_ID:-foundation-minio-archiver}
+      KAFKA_TOPICS: ${ARCHIVER_KAFKA_TOPICS:-cdc.public.orders,cdc.foundation_source.customers}
+      KAFKA_AUTO_OFFSET_RESET: earliest
+      MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_BUCKET: raw
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-foundation_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-foundation_minio_local_only}
+      ARCHIVER_BATCH_MAX_MESSAGES: ${ARCHIVER_BATCH_MAX_MESSAGES:-500}
+      ARCHIVER_BATCH_MAX_BYTES: ${ARCHIVER_BATCH_MAX_BYTES:-1048576}
+      ARCHIVER_FLUSH_INTERVAL_SECONDS: ${ARCHIVER_FLUSH_INTERVAL_SECONDS:-5}
+    networks:
+      - data-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    stop_grace_period: 30s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   mysql_data:
   kafka_data:
+  minio_data:
 
 networks:
   data-network:
