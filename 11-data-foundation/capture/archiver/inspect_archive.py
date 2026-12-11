@@ -156,11 +156,15 @@ def validate_record(record: Any, path: ObjectPath, line_number: int) -> tuple[in
     return offset, operation
 
 
-def validate_object(s3: BaseClient, bucket: str, key: str) -> ObjectSummary:
+def read_object_records(
+    s3: BaseClient,
+    bucket: str,
+    key: str,
+) -> tuple[ObjectPath, list[tuple[dict[str, Any], int, str]]]:
     path = parse_object_path(key)
     response = s3.get_object(Bucket=bucket, Key=key)
     body = response["Body"]
-    summary = ObjectSummary(path=path)
+    records: list[tuple[dict[str, Any], int, str]] = []
     previous_offset: int | None = None
 
     try:
@@ -178,24 +182,33 @@ def validate_object(s3: BaseClient, bucket: str, key: str) -> ObjectSummary:
                 offset, operation = validate_record(record, path, line_number)
                 if previous_offset is not None and offset <= previous_offset:
                     raise ArchiveValidationError(f"Offsets não crescem no objeto: {key}")
-                if summary.first_record_offset is None:
-                    summary.first_record_offset = offset
-                summary.last_record_offset = offset
                 previous_offset = offset
-                summary.records += 1
-                summary.operations[operation] = summary.operations.get(operation, 0) + 1
+                records.append((record, offset, operation))
     except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as error:
         raise ArchiveValidationError(f"Falha ao descomprimir {key}: {error}") from error
     finally:
         body.close()
 
-    if summary.records == 0:
+    if not records:
         raise ArchiveValidationError(f"O objeto não contém eventos: {key}")
     if (
-        summary.first_record_offset != path.offset_start
-        or summary.last_record_offset != path.offset_end
+        records[0][1] != path.offset_start
+        or records[-1][1] != path.offset_end
     ):
         raise ArchiveValidationError(f"Offsets do conteúdo não correspondem ao caminho: {key}")
+    return path, records
+
+
+def validate_object(s3: BaseClient, bucket: str, key: str) -> ObjectSummary:
+    path, records = read_object_records(s3, bucket, key)
+    summary = ObjectSummary(
+        path=path,
+        records=len(records),
+        first_record_offset=records[0][1],
+        last_record_offset=records[-1][1],
+    )
+    for _, _, operation in records:
+        summary.operations[operation] = summary.operations.get(operation, 0) + 1
     return summary
 
 

@@ -5,7 +5,7 @@ PROJECT_NAME ?= data-foundation
 COMPOSE ?= docker compose -p $(PROJECT_NAME)
 ENV_FILE := .env
 
-.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate
+.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
 
 help:
 	@printf '%s\n' \
@@ -23,6 +23,10 @@ help:
 		'  make create-mysql-topics    Criar os tópicos CDC e de histórico de schema' \
 		'  make register-mysql-cdc     Registrar/atualizar o conector Debezium de clientes' \
 		'  make create-raw-bucket      Garantir que o bucket raw exista no MinIO' \
+		'  make init-clickhouse-raw    Criar idempotentemente a tabela bruta no ClickHouse' \
+		'  make init-clickhouse-kafka  Iniciar ingestão contínua de Kafka para ClickHouse' \
+		'  make init-clickhouse-replay Criar a área e o registro de replay no ClickHouse' \
+		'  make replay-archive OBJECT=... [REPLAY_TARGET=sandbox] Reproduzir objeto MinIO' \
 		'  make build-archiver         Construir a imagem do arquivador e ferramentas' \
 		'  make start-archiver         Iniciar o consumidor Kafka que arquiva no MinIO' \
 		'  make stop-archiver          Parar o consumidor de arquivamento' \
@@ -32,7 +36,7 @@ help:
 		'  make archive-report         Contar eventos por origem, offsets e operação' \
 		'  make archive-validate       Validar gzip, JSON Lines e metadados' \
 		'  make down                   Parar e remover containers (preserva volumes)' \
-		'  make reset CONFIRM_RESET=yes  Remover containers e todos os volumes de dados'
+		'  make reset CONFIRM_RESET=yes  Remover containers e todos os volumes de dados (inclui ClickHouse)'
 
 check-env:
 	@if [ ! -f "$(ENV_FILE)" ]; then \
@@ -89,6 +93,21 @@ register-mysql-cdc: check-env configure-mysql-cdc create-mysql-topics
 create-raw-bucket: check-env
 	@PROJECT_NAME="$(PROJECT_NAME)" ENV_FILE="$(ENV_FILE)" sh scripts/create_raw_bucket.sh
 
+init-clickhouse-raw: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
+		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
+		< warehouse/clickhouse/001_raw_events.sql
+
+init-clickhouse-kafka: check-env create-postgres-topic create-mysql-topics init-clickhouse-raw
+	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
+		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
+		< warehouse/clickhouse/002_kafka_ingest.sql
+
+init-clickhouse-replay: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
+		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
+		< warehouse/clickhouse/003_replay.sql
+
 build-archiver: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture build archiver
 
@@ -118,9 +137,17 @@ archive-report: check-env build-archiver
 archive-validate: check-env build-archiver
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver /app/inspect_archive.py validate
 
+replay-archive: check-env build-archiver init-clickhouse-replay
+	@if [ -z "$(OBJECT)" ]; then \
+		printf 'Informe a chave do objeto: make replay-archive OBJECT=<chave> [REPLAY_TARGET=sandbox]\n' >&2; \
+		exit 1; \
+	fi
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture run --rm --no-deps --entrypoint python archiver \
+		/app/replay_archive.py --target "$(if $(REPLAY_TARGET),$(REPLAY_TARGET),sandbox)" --object "$(OBJECT)"
+
 reset: check-env
 	@if [ "$(CONFIRM_RESET)" != "yes" ]; then \
-		printf 'Isso apagará os dados locais dos bancos, Kafka e MinIO. Confirme com: make reset CONFIRM_RESET=yes\n' >&2; \
+		printf 'Isso apagará os dados locais dos bancos, Kafka, MinIO e ClickHouse. Confirme com: make reset CONFIRM_RESET=yes\n' >&2; \
 		exit 1; \
 	fi
 	@$(COMPOSE) --env-file "$(ENV_FILE)" down --volumes --remove-orphans

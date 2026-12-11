@@ -2,10 +2,12 @@ import gzip
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from botocore.exceptions import ClientError
 
 from archiver import object_key, put_immutable_object, serialize_record
 from inspect_archive import ArchiveValidationError, validate_object
+from replay_archive import ReplayConflictError, replay_object, validate_target
 
 
 class FakeMessage:
@@ -77,6 +79,61 @@ class FakeArchiveS3:
 
     def get_object(self, *, Bucket, Key):
         return {"Body": io.BytesIO(self.body)}
+
+
+class FakeReplayClient:
+    def __init__(self):
+        self.events = []
+        self.processed_objects = []
+        self.fail_next_registry_insert = False
+
+    def query(self, query, parameters=None):
+        if "processed_objects" in query:
+            rows = [
+                (key,)
+                for target, key, _event_count in self.processed_objects
+                if target == parameters["target"] and key == parameters["object_key"]
+            ]
+            return SimpleNamespace(result_rows=rows)
+
+        if "cdc_events" in query:
+            rows = []
+            for event in self.events:
+                if (
+                    event["replay_target"] == parameters["target"]
+                    and event["kafka_topic"] == parameters["topic"]
+                    and event["kafka_partition"] == parameters["partition"]
+                    and parameters["offset_start"]
+                    <= event["kafka_offset"]
+                    <= parameters["offset_end"]
+                ):
+                    rows.append(
+                        (
+                            event["kafka_offset"],
+                            event["kafka_key"],
+                            event["raw_event"],
+                            event["is_tombstone"],
+                        )
+                    )
+            return SimpleNamespace(result_rows=rows)
+
+        raise AssertionError(f"Unexpected query: {query}")
+
+    def insert(self, table, data, column_names=None):
+        rows = [dict(zip(column_names, row)) for row in data]
+        if table == "replay.cdc_events":
+            self.events.extend(rows)
+            return
+        if table == "replay.processed_objects":
+            if self.fail_next_registry_insert:
+                self.fail_next_registry_insert = False
+                raise RuntimeError("simulated registry failure")
+            self.processed_objects.extend(
+                (row["replay_target"], row["object_key"], row["event_count"])
+                for row in rows
+            )
+            return
+        raise AssertionError(f"Unexpected table: {table}")
 
 
 class ArchiverTests(unittest.TestCase):
@@ -165,6 +222,120 @@ class ArchiverTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ArchiveValidationError, "Falha ao descomprimir"):
             validate_object(FakeArchiveS3(b"not a gzip archive"), "raw", key)
+
+    def test_replay_preserves_tombstones_and_skips_processed_objects(self):
+        key = "mysql/cdc.foundation_source.customers/partition=0/offsets=10-11.jsonl.gz"
+        records = [
+            {
+                "kafka": {
+                    "topic": "cdc.foundation_source.customers",
+                    "partition": 0,
+                    "offset": offset,
+                    "timestamp_type": 1,
+                    "timestamp_ms": 1_700_000_000_000,
+                    "headers": [],
+                },
+                "key": {"customer_id": 1001},
+                "value": value,
+                "tombstone": tombstone,
+            }
+            for offset, value, tombstone in (
+                (10, {"op": "d", "before": {"customer_id": 1001}}, False),
+                (11, None, True),
+            )
+        ]
+        body = gzip.compress(
+            b"".join(json.dumps(record).encode() + b"\n" for record in records),
+            mtime=0,
+        )
+        s3 = FakeArchiveS3(body)
+        client = FakeReplayClient()
+
+        result = replay_object(s3, client, "raw", "replay-test", key)
+        repeated = replay_object(s3, client, "raw", "replay-test", key)
+
+        self.assertEqual(result.inserted_count, 2)
+        self.assertEqual(repeated.status, "already_processed")
+        self.assertEqual(len(client.events), 2)
+        self.assertEqual(client.events[1]["raw_event"], None)
+        self.assertEqual(client.events[1]["is_tombstone"], 1)
+        self.assertEqual(client.events[1]["kafka_key"], '{"customer_id":1001}')
+        self.assertEqual(len(client.processed_objects), 1)
+
+    def test_replay_recovers_after_event_insert_before_object_registration(self):
+        key = "mysql/cdc.foundation_source.customers/partition=0/offsets=10-10.jsonl.gz"
+        record = {
+            "kafka": {
+                "topic": "cdc.foundation_source.customers",
+                "partition": 0,
+                "offset": 10,
+                "timestamp_type": 1,
+                "timestamp_ms": 1_700_000_000_000,
+                "headers": [],
+            },
+            "key": {"customer_id": 1001},
+            "value": {"op": "c"},
+            "tombstone": False,
+        }
+        body = gzip.compress(json.dumps(record).encode() + b"\n", mtime=0)
+        s3 = FakeArchiveS3(body)
+        client = FakeReplayClient()
+        client.fail_next_registry_insert = True
+
+        with self.assertRaisesRegex(RuntimeError, "simulated registry failure"):
+            replay_object(s3, client, "raw", "replay-test", key)
+
+        retry = replay_object(s3, client, "raw", "replay-test", key)
+
+        self.assertEqual(retry.inserted_count, 0)
+        self.assertEqual(retry.existing_count, 1)
+        self.assertEqual(len(client.events), 1)
+        self.assertEqual(len(client.processed_objects), 1)
+
+    def test_rejects_unsafe_replay_target(self):
+        with self.assertRaisesRegex(ValueError, "TARGET"):
+            validate_target("sandbox; DROP TABLE replay.cdc_events")
+
+    def test_replay_rejects_different_content_for_existing_offset(self):
+        key = "mysql/cdc.foundation_source.customers/partition=0/offsets=10-10.jsonl.gz"
+        record = {
+            "kafka": {
+                "topic": "cdc.foundation_source.customers",
+                "partition": 0,
+                "offset": 10,
+                "timestamp_type": 1,
+                "timestamp_ms": 1_700_000_000_000,
+                "headers": [],
+            },
+            "key": {"customer_id": 1001},
+            "value": {"op": "c"},
+            "tombstone": False,
+        }
+        body = gzip.compress(json.dumps(record).encode() + b"\n", mtime=0)
+        client = FakeReplayClient()
+        client.events.append(
+            {
+                "replay_target": "replay-test",
+                "kafka_topic": "cdc.foundation_source.customers",
+                "kafka_partition": 0,
+                "kafka_offset": 10,
+                "kafka_key": '{"customer_id":1001}',
+                "raw_event": '{"op":"u"}',
+                "is_tombstone": 0,
+            }
+        )
+
+        with self.assertRaisesRegex(ReplayConflictError, "Conteúdo diferente"):
+            replay_object(
+                FakeArchiveS3(body),
+                client,
+                "raw",
+                "replay-test",
+                key,
+            )
+
+        self.assertEqual(len(client.events), 1)
+        self.assertEqual(client.processed_objects, [])
 
 
 if __name__ == "__main__":

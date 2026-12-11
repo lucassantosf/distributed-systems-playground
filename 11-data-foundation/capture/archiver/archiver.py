@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from types import FrameType
-from typing import Any
+from typing import Any, Protocol
 
 import boto3
 from botocore.client import BaseClient
@@ -29,6 +29,12 @@ TOPIC_ORIGINS = {
     "cdc.foundation_source.customers": "mysql",
 }
 STOP_REQUESTED = threading.Event()
+
+
+class S3ClientSettings(Protocol):
+    endpoint_url: str
+    access_key: str
+    secret_key: str
 
 
 @dataclass(frozen=True)
@@ -220,7 +226,7 @@ def put_immutable_object(
     return "created"
 
 
-def create_s3_client(settings: Settings) -> BaseClient:
+def create_s3_client(settings: S3ClientSettings) -> BaseClient:
     return boto3.client(
         "s3",
         endpoint_url=settings.endpoint_url,

@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir --requirement requirements.txt \
 
 COPY archiver.py .
 COPY inspect_archive.py .
+COPY replay_archive.py .
 COPY tests ./tests
 
 USER 10001:10001

@@ -525,29 +525,177 @@ O comando descomprime o `.jsonl.gz` no terminal sem modificar o objeto. `make ar
 
 **Camada conceitual:** 2 — Preservação dos dados brutos e do histórico. **Foco:** manter uma cópia bruta consultável para as transformações posteriores, sem substituir o arquivo histórico.
 
-**[ ] Card 4.1 — ClickHouse e tabela de eventos brutos**
+Esta camada recebe os eventos CDC e os disponibiliza para consultas sem aplicar regras de negócio. O **ClickHouse** é usado como banco analítico colunar: permite consultar grandes volumes de eventos com eficiência, mantendo a área `raw` separada dos bancos transacionais. A tabela persistente guarda o envelope CDC original e os metadados Kafka para rastrear cada evento; ela é append-only para preservar o que foi recebido. O ClickHouse não substitui o MinIO: o **MinIO** continua sendo o arquivo durável e imutável, enquanto a tabela `raw` oferece uma cópia prática para consultas e transformações posteriores.
 
-Adicionar ClickHouse ao Compose com volume persistente, healthcheck e credenciais locais. Criar um database `raw` e uma tabela append-only para registrar a mensagem CDC completa, tópico, partição, offset e horário de ingestão.
+Para a ingestão contínua, a **tabela Kafka do ClickHouse** consome os tópicos CDC usando um grupo próprio, independente do arquivador do Epic 3. Uma **materialized view** transfere as mensagens recebidas para a tabela persistente; assim, a tabela Kafka funciona como transporte, e não como destino de consulta ou lugar para regras de negócio. O replay do Card 4.3 usa **Python** para ler objetos selecionados do MinIO e reconstruir os eventos em uma tabela isolada no ClickHouse. Isso permite testar recuperação e reprocessamento sem consultar as origens, republicar no Kafka ou misturar o replay com o fluxo contínuo.
 
-A tabela deve permitir identificar duplicatas por tópico, partição e offset, sem descartar o envelope original. Não armazenar campos que foram excluídos na captura.
+**[OK] Card 4.1 — ClickHouse e tabela de eventos brutos**
+
+O serviço `clickhouse` usa a imagem `clickhouse/clickhouse-server:24.12.6.70-alpine`, um volume persistente e healthcheck. A porta HTTP fica disponível somente em `127.0.0.1:8123` por padrão, e usuário, senha e porta podem ser configurados no `.env` com base no `.env.example`. O script `warehouse/clickhouse/001_raw_events.sql` cria idempotentemente o database `raw` e a tabela append-only `raw.cdc_events`, tanto na inicialização de um volume novo quanto ao executar `make init-clickhouse-raw`.
+
+A tabela armazena tópico, partição, offset, horário de ingestão e o envelope CDC original como texto em `raw_event`. A ordenação por tópico, partição e offset permite localizar duplicatas sem descartar os envelopes recebidos. Ela usa o mecanismo `MergeTree`, não aplica transformações e não define colunas para dados excluídos na captura; o envelope enviado deve respeitar a allowlist definida no Epic 2.
 
 **Concluído quando:** o ClickHouse fica saudável, a tabela bruta pode ser consultada e um evento de teste pode ser inserido e recuperado sem alteração do JSON original.
 
-**[ ] Card 4.2 — Integração Kafka com ClickHouse**
+#### Validar o Card 4.1
 
-Configurar no ClickHouse uma tabela de consumo Kafka e uma materialized view que persista as mensagens CDC na tabela `raw` criada no card anterior. A tabela deve consumir os tópicos de clientes e pedidos e guardar os metadados Kafka necessários para rastreabilidade.
+Suba a stack e confirme que o serviço `clickhouse` está `healthy`:
 
-Usar um grupo de consumidores Kafka exclusivo para o ClickHouse, diferente do grupo do arquivador MinIO. Documentar como verificar o lag e como reiniciar o consumo. A tabela de consumo deve ser apenas o transporte; não aplicar regras de negócio nela.
+```bash
+make config
+make up
+make status
+```
 
-**Concluído quando:** após o snapshot, os eventos aparecem tanto no ClickHouse quanto no MinIO; uma nova alteração na origem chega aos dois destinos; tópico, partição e offset permitem rastrear um evento.
+Com o serviço `clickhouse` em estado `healthy`, aplique (ou reaplique) o DDL:
 
-**[ ] Card 4.3 — Replay do MinIO para uma área analítica isolada**
+```bash
+make init-clickhouse-raw
+```
 
-Criar um comando Python que leia objetos selecionados do MinIO e insira seus eventos em uma tabela ClickHouse de replay separada da tabela alimentada continuamente por Kafka. A tabela de replay deve ter uma chave que permita deduplicar pela combinação tópico, partição e offset, inclusive após reinicialização. O comando não pode consultar PostgreSQL/MySQL, publicar novamente nos tópicos de origem nem alterar os objetos arquivados.
+Confirme que a tabela existe:
 
-Registrar os objetos processados. Permitir escolher um destino de teste para que o replay não misture dados reprocessados com o fluxo ativo.
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "DESCRIBE TABLE raw.cdc_events"'
+```
+
+Insira um evento sintético de validação e consulte o envelope armazenado:
+
+```bash
+printf '%s\n' '{"kafka_topic":"card_4_1_validation","kafka_partition":0,"kafka_offset":1,"raw_event":"{\"op\":\"c\",\"after\":{\"test_id\":1}}"}' \
+  | docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "INSERT INTO raw.cdc_events FORMAT JSONEachRow"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT raw_event FROM raw.cdc_events WHERE kafka_topic = '\''card_4_1_validation'\'' AND kafka_partition = 0 AND kafka_offset = 1 ORDER BY ingested_at DESC LIMIT 1 FORMAT TabSeparatedRaw"'
+```
+
+O resultado esperado é exatamente `{"op":"c","after":{"test_id":1}}`. Para exercitar a identificação de duplicatas, repita o `INSERT` do evento de validação; a consulta abaixo mostrará duas cópias do mesmo tópico, partição e offset, mantendo o envelope nas duas linhas:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT kafka_topic, kafka_partition, kafka_offset, count() AS copies FROM raw.cdc_events GROUP BY kafka_topic, kafka_partition, kafka_offset HAVING copies > 1"'
+```
+
+O evento de validação permanece na tabela. Para conferir que o volume o preserva, reinicie o serviço, aguarde o estado `healthy` em `make status` e execute novamente a consulta `SELECT raw_event` acima, sem repetir o `INSERT`. `make down` preserva o volume `clickhouse_data`; `make reset CONFIRM_RESET=yes` também o apaga.
+
+**[OK] Card 4.2 — Integração Kafka com ClickHouse**
+
+O script `warehouse/clickhouse/002_kafka_ingest.sql` cria a tabela de consumo `raw.kafka_cdc_events` com o formato `JSONAsString`, preservando o envelope CDC completo em `raw_event`. A materialized view `raw.kafka_cdc_events_mv` copia cada evento para `raw.cdc_events` e mapeia as colunas virtuais `_topic`, `_partition` e `_offset` para os metadados da tabela persistente. Não há transformação nem regra de negócio nesta etapa.
+
+O consumer usa o grupo persistente e exclusivo `foundation-clickhouse-raw`, independente do grupo `foundation-minio-archiver`. Na primeira execução, um grupo sem offsets lê o backlog disponível; depois, o Kafka mantém os offsets para a retomada após reinícios. O comando `make init-clickhouse-kafka` cria os tópicos necessários se faltarem e aplica idempotentemente a configuração, depois de subir Kafka e ClickHouse.
+
+O Kafka também pode carregar tombstones — mensagens com valor nulo publicadas após o evento CDC de exclusão. O ClickHouse Kafka Engine não grava essas mensagens sem valor na tabela; o evento Debezium de exclusão (`op: "d"`) é mantido, e o MinIO continua sendo o destino que arquiva também os tombstones. Por isso, a contagem bruta no ClickHouse pode ser menor que a do arquivo MinIO por essa diferença de transporte, sem perder o evento de exclusão. Se o último offset de um tópico for um tombstone, o lag reportado pelo grupo ClickHouse pode permanecer em `1` até chegar outra mensagem com valor.
+
+**Concluído quando:** após o snapshot, os eventos CDC com valor aparecem no ClickHouse e no MinIO; uma nova alteração na origem chega aos dois destinos; tópico, partição e offset permitem rastrear cada evento. O lag pode ser verificado no grupo ClickHouse, e reiniciar ClickHouse não deve recriar o grupo nem reiniciar offsets já confirmados.
+
+#### Validar o Card 4.2
+
+Com `.env` configurado, inicie os serviços e aplique os dados e conectores de origem. Se os conectores já estiverem registrados, os comandos `register` atualizam a mesma configuração:
+
+```bash
+make up
+make seed
+make register-postgres-cdc
+make register-mysql-cdc
+make init-clickhouse-kafka
+make start-archiver
+make status
+```
+
+Confirme que existem eventos dos dois tópicos e que o envelope foi preservado:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT kafka_topic, count() AS events, min(kafka_offset) AS first_offset, max(kafka_offset) AS last_offset FROM raw.cdc_events WHERE kafka_topic IN ('\''cdc.public.orders'\'', '\''cdc.foundation_source.customers'\'') GROUP BY kafka_topic ORDER BY kafka_topic"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT kafka_topic, kafka_partition, kafka_offset, raw_event FROM raw.cdc_events ORDER BY ingested_at DESC LIMIT 5 FORMAT Vertical"'
+```
+
+Verifique o lag e os offsets confirmados do grupo dedicado. Aguarde o processamento se houver lag:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T kafka \
+  /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 \
+  --describe --group foundation-clickhouse-raw
+```
+
+Para validar uma alteração nova nos dois destinos, insira um cliente sintético com um `customer_id` ainda não usado (o exemplo usa `9998`):
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T mysql sh -ec \
+  'MYSQL_PWD="$MYSQL_PASSWORD" mysql --user="$MYSQL_USER" --database="$MYSQL_DATABASE" -e "INSERT INTO customers (customer_id, tenant_id, display_name, email, created_at, updated_at) VALUES (9998, '\''tenant-alpha'\'', '\''Cliente CDC ClickHouse'\'', '\''cdc-clickhouse@example.invalid'\'', CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6))"'
+```
+
+Aguarde o evento no ClickHouse e confirme que a coluna `email` não foi capturada:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT kafka_topic, kafka_partition, kafka_offset, raw_event FROM raw.cdc_events WHERE kafka_topic = '\''cdc.foundation_source.customers'\'' AND JSONExtractInt(raw_event, '\''after'\'', '\''customer_id'\'') = 9998 ORDER BY kafka_offset DESC LIMIT 1 FORMAT Vertical"'
+```
+
+Confirme que o arquivador continuou ativo e que os objetos permanecem válidos:
+
+```bash
+make archive-list
+make archive-validate
+```
+
+Localize em `archive-list` o objeto cujo intervalo de offsets inclui o offset retornado pelo ClickHouse e leia-o para confirmar que contém `customer_id` `9998`:
+
+```bash
+make archive-read OBJECT=<chave-do-objeto> | grep -F '"customer_id":9998'
+```
+
+Para restaurar os dados de origem ao estado anterior, exclua o cliente sintético. O evento `op: "d"` também deve aparecer no ClickHouse; o histórico CDC correspondente continua preservado no ClickHouse e no MinIO:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T mysql sh -ec \
+  'MYSQL_PWD="$MYSQL_PASSWORD" mysql --user="$MYSQL_USER" --database="$MYSQL_DATABASE" -e "DELETE FROM customers WHERE customer_id = 9998"'
+```
+
+Para testar retomada, pare e suba apenas o ClickHouse com `docker compose -p data-foundation --env-file .env restart clickhouse`; após ficar `healthy`, consulte novamente `raw.cdc_events` e verifique o grupo. Os offsets confirmados devem ser retomados sem duplicar o evento de teste nem afetar o consumer MinIO.
+
+**[OK] Card 4.3 — Replay do MinIO para uma área analítica isolada**
+
+O comando `capture/archiver/replay_archive.py` lê somente objetos selecionados do bucket `raw` no MinIO e grava os eventos nas tabelas do database `replay`, separado de `raw.cdc_events`, que recebe o fluxo Kafka contínuo. `warehouse/clickhouse/003_replay.sql` cria `replay.cdc_events` e o registro persistente `replay.processed_objects`. Cada execução recebe um `REPLAY_TARGET` para manter replays independentes dentro dessa área isolada.
+
+A chave lógica da tabela de eventos é `REPLAY_TARGET` + tópico + partição + offset; `ReplacingMergeTree` e consultas com `FINAL` garantem a visão deduplicada. Antes de inserir, o comando compara os offsets existentes e só grava eventos ausentes; se o processo falhar após gravar eventos mas antes de registrar o objeto, uma nova execução retoma sem duplicá-los. Depois da inserção, o objeto e sua contagem são registrados em `replay.processed_objects`; objetos já registrados são ignorados em reexecuções. O registro e os eventos sobrevivem a reinícios do ClickHouse.
+
+O replay preserva também tombstones: `kafka_key` guarda a chave serializada, `raw_event` fica `NULL` e `is_tombstone` vale `1`. Para eventos com valor, `raw_event` contém o JSON do valor CDC. O comando valida gzip, JSON Lines e metadados do arquivo antes de gravar; não consulta PostgreSQL/MySQL nem Kafka, não publica mensagens e não altera objetos no MinIO.
 
 **Concluído quando:** é possível reconstruir os eventos de um conjunto escolhido de objetos em um destino vazio, repetir o mesmo comando sem duplicar registros e obter a mesma quantidade de eventos que consta no arquivo.
+
+#### Validar o Card 4.3
+
+Com ClickHouse e MinIO saudáveis, escolha uma chave `.jsonl.gz` retornada por `make archive-list` e inicialize a área de replay:
+
+```bash
+make init-clickhouse-replay
+make archive-list
+```
+
+Reproduza o objeto em um destino isolado. Substitua o exemplo por uma chave realmente listada:
+
+```bash
+make replay-archive \
+  OBJECT=mysql/cdc.foundation_source.customers/partition=0/offsets=13-14.jsonl.gz \
+  REPLAY_TARGET=card43-validacao
+```
+
+O resultado informa quantos eventos foram inseridos. Consulte a quantidade deduplicada e o registro do objeto:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT replay_target, count() AS events, countIf(is_tombstone = 1) AS tombstones FROM replay.cdc_events FINAL WHERE replay_target = '\''card43-validacao'\'' GROUP BY replay_target"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT object_key, event_count FROM replay.processed_objects FINAL WHERE replay_target = '\''card43-validacao'\''"'
+```
+
+Repita exatamente o comando de replay com o mesmo target e objeto. O resultado deve indicar `already_processed`, e a contagem em `replay.cdc_events FINAL` deve permanecer igual à quantidade reportada pelo arquivo. Para confirmar o isolamento, reproduza o mesmo objeto com outro `REPLAY_TARGET` e confirme que cada destino apresenta sua própria contagem. Reiniciar o ClickHouse e repetir a consulta também deve preservar os registros e o controle de objetos processados. O replay não inicia o arquivador nem acessa os tópicos Kafka; ele requer apenas ClickHouse e MinIO ativos.
 
 ### Epic 5 — Transformação e publicação com dbt
 

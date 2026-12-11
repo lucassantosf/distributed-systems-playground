@@ -156,6 +156,35 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.12.6.70-alpine
+    environment:
+      CLICKHOUSE_DB: raw
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-foundation}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-foundation_local_only}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./warehouse/clickhouse/001_raw_events.sql:/docker-entrypoint-initdb.d/001_raw_events.sql:ro
+    networks:
+      - data-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --user=\"$${CLICKHOUSE_USER}\" --password=\"$${CLICKHOUSE_PASSWORD}\" --query='SELECT 1' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    restart: unless-stopped
+
   minio-client:
     image: bitnamilegacy/minio-client:2025.4.16-debian-12-r0
     profiles:
@@ -197,6 +226,10 @@ services:
       MINIO_BUCKET: raw
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-foundation_minio}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-foundation_minio_local_only}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: 8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-foundation}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-foundation_local_only}
       ARCHIVER_BATCH_MAX_MESSAGES: ${ARCHIVER_BATCH_MAX_MESSAGES:-500}
       ARCHIVER_BATCH_MAX_BYTES: ${ARCHIVER_BATCH_MAX_BYTES:-1048576}
       ARCHIVER_FLUSH_INTERVAL_SECONDS: ${ARCHIVER_FLUSH_INTERVAL_SECONDS:-5}
@@ -215,6 +248,7 @@ volumes:
   mysql_data:
   kafka_data:
   minio_data:
+  clickhouse_data:
 
 networks:
   data-network:
