@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1160" viewBox="0 0 1440 1160" role="img" aria-labelledby="title description">
+  <title id="title">Camadas e stack do protótipo Data Foundation</title>
+  <desc id="description">Diagrama do fluxo local de dados: PostgreSQL e MySQL passam por Debezium e Kafka; eventos são arquivados no MinIO e ingeridos no ClickHouse; dbt transforma e publica métricas; Metabase consulta as tabelas publicadas com isolamento por tenant no ClickHouse.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172033; }
+      .title { font-size: 30px; font-weight: 700; }
+      .subtitle { font-size: 16px; fill: #475569; }
+      .layer-title { font-size: 19px; font-weight: 700; }
+      .layer-subtitle { font-size: 14px; fill: #475569; }
+      .card-title { font-size: 17px; font-weight: 700; }
+      .card-copy { font-size: 14px; fill: #475569; }
+      .small { font-size: 12px; fill: #475569; }
+      .arrow { fill: none; stroke: #475569; stroke-width: 2.5; marker-end: url(#arrow); }
+      .branch { fill: none; stroke: #64748b; stroke-width: 2; }
+    </style>
+  </defs>
+
+  <rect width="1440" height="1160" fill="#f8fafc"/>
+  <text class="title" x="60" y="58">Data Foundation — camadas e stack local</text>
+  <text class="subtitle" x="60" y="90">Fluxo conceitual do protótipo executado localmente com Docker Compose</text>
+
+  <rect x="50" y="125" width="1340" height="190" rx="18" fill="#eff6ff" stroke="#93c5fd" stroke-width="2"/>
+  <text class="layer-title" x="80" y="175">1. Captura e proteção</text>
+  <text class="layer-subtitle" x="80" y="201">Capturar mudanças</text>
+  <text class="layer-subtitle" x="80" y="222">e transportá-las</text>
+  <rect x="360" y="175" width="220" height="95" rx="12" fill="#ffffff" stroke="#60a5fa" stroke-width="2"/>
+  <text class="card-title" x="380" y="210">Origens</text>
+  <text class="card-copy" x="380" y="238">PostgreSQL · MySQL</text>
+  <path class="arrow" d="M585 222 H635"/>
+  <rect x="650" y="175" width="245" height="95" rx="12" fill="#ffffff" stroke="#60a5fa" stroke-width="2"/>
+  <text class="card-title" x="670" y="210">Debezium Connect</text>
+  <text class="card-copy" x="670" y="238">Conectores CDC · snapshot</text>
+  <path class="arrow" d="M900 222 H945"/>
+  <rect x="960" y="175" width="260" height="95" rx="12" fill="#ffffff" stroke="#60a5fa" stroke-width="2"/>
+  <text class="card-title" x="980" y="210">Apache Kafka (KRaft)</text>
+  <text class="card-copy" x="980" y="238">Tópicos · buffer temporário</text>
+
+  <rect x="50" y="335" width="1340" height="240" rx="18" fill="#f0fdf4" stroke="#86efac" stroke-width="2"/>
+  <text class="layer-title" x="80" y="385">2. Preservação do bruto</text>
+  <text class="layer-subtitle" x="80" y="411">Arquivar e manter</text>
+  <text class="layer-subtitle" x="80" y="432">uma cópia consultável</text>
+  <rect x="380" y="425" width="220" height="92" rx="12" fill="#ffffff" stroke="#4ade80" stroke-width="2"/>
+  <text class="card-title" x="400" y="460">Consumidor Python</text>
+  <text class="card-copy" x="400" y="487">confluent-kafka · boto3</text>
+  <rect x="700" y="375" width="220" height="92" rx="12" fill="#ffffff" stroke="#4ade80" stroke-width="2"/>
+  <text class="card-title" x="720" y="410">MinIO</text>
+  <text class="card-copy" x="720" y="437">Arquivo durável · API S3</text>
+  <rect x="990" y="440" width="270" height="92" rx="12" fill="#ffffff" stroke="#4ade80" stroke-width="2"/>
+  <text class="card-title" x="1010" y="475">ClickHouse · raw</text>
+  <text class="card-copy" x="1010" y="502">Cópia bruta consultável</text>
+  <path class="branch" d="M1090 270 V355 H490 V415"/>
+  <path class="arrow" d="M490 417 V425"/>
+  <path class="arrow" d="M600 455 C640 455 655 420 690 420"/>
+  <path class="arrow" d="M1090 355 V430 H1125 V430"/>
+  <text class="small" x="930" y="350">consumo independente do Kafka</text>
+
+  <rect x="50" y="595" width="1340" height="190" rx="18" fill="#fff7ed" stroke="#fdba74" stroke-width="2"/>
+  <text class="layer-title" x="80" y="645">3. Transformação e publicação</text>
+  <text class="layer-subtitle" x="80" y="671">Normalizar, aplicar</text>
+  <text class="layer-subtitle" x="80" y="692">regras e testar métricas</text>
+  <rect x="490" y="640" width="260" height="95" rx="12" fill="#ffffff" stroke="#fb923c" stroke-width="2"/>
+  <text class="card-title" x="510" y="675">dbt Core</text>
+  <text class="card-copy" x="510" y="703">staging · business · testes</text>
+  <path class="arrow" d="M755 687 H835"/>
+  <rect x="850" y="640" width="310" height="95" rx="12" fill="#ffffff" stroke="#fb923c" stroke-width="2"/>
+  <text class="card-title" x="870" y="675">ClickHouse · published</text>
+  <text class="card-copy" x="870" y="703">Métricas com contrato estável</text>
+  <path class="arrow" d="M1125 532 V580 H620 V630"/>
+  <text class="small" x="720" y="573">dados brutos para transformação</text>
+
+  <rect x="50" y="805" width="1340" height="190" rx="18" fill="#faf5ff" stroke="#d8b4fe" stroke-width="2"/>
+  <text class="layer-title" x="80" y="855">4. Consumo analítico</text>
+  <text class="layer-subtitle" x="80" y="881">Consultar indicadores</text>
+  <text class="layer-subtitle" x="80" y="902">e apoiar decisões</text>
+  <rect x="500" y="850" width="250" height="95" rx="12" fill="#ffffff" stroke="#c084fc" stroke-width="2"/>
+  <text class="card-title" x="520" y="885">Metabase</text>
+  <text class="card-copy" x="520" y="913">Conexão somente leitura</text>
+  <path class="arrow" d="M755 897 H835"/>
+  <rect x="850" y="850" width="310" height="95" rx="12" fill="#ffffff" stroke="#c084fc" stroke-width="2"/>
+  <text class="card-title" x="870" y="885">Painéis e exploração</text>
+  <text class="card-copy" x="870" y="913">Indicadores por dia e tenant</text>
+  <path class="arrow" d="M1005 735 V780 H625 V840"/>
+  <text class="small" x="735" y="774">consulta dados publicados</text>
+  <rect x="500" y="955" width="660" height="28" rx="8" fill="#f3e8ff"/>
+  <text class="small" x="520" y="974">Isolamento por tenant: políticas de linha no ClickHouse; filtro do painel não é controle de segurança.</text>
+
+  <rect x="50" y="1020" width="1340" height="95" rx="16" fill="#e2e8f0"/>
+  <text class="layer-title" x="80" y="1057">Transversal</text>
+  <text class="card-copy" x="250" y="1055">Docker Compose + Make: operação local</text>
+  <text class="card-copy" x="250" y="1082">Governança · qualidade · privacidade · acesso · monitoramento · recuperação e replay</text>
+</svg>

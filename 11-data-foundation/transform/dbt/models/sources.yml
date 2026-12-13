@@ -1,0 +1,9 @@
+version: 2
+
+sources:
+  - name: cdc
+    description: Eventos CDC brutos ou reconstruídos por replay no ClickHouse.
+    schema: "{{ env_var('DBT_SOURCE_DATABASE', 'raw') }}"
+    tables:
+      - name: cdc_events
+        description: Envelope CDC e metadados Kafka preservados na área selecionada.

@@ -111,17 +111,9 @@ Todos os componentes rodam localmente com Docker Compose. Não há cobrança de 
 
 O Debezium Connect captura as mudanças das fontes e as publica nos tópicos Kafka. Kafka desacopla a captura dos consumidores e retém eventos temporariamente, conforme a política de retenção do broker/tópico; isso facilita o consumo e a recuperação operacional, mas não substitui o arquivo histórico. A partir do Kafka, os eventos serão arquivados no MinIO e consumidos também pelo ClickHouse para consulta e transformação. O MinIO preserva os eventos recebidos; o ClickHouse mantém uma cópia consultável para os modelos dbt. O dbt publica os conjuntos de dados consumidos pelo Metabase.
 
-```text
-PostgreSQL ─┐
-            ├─ Debezium Connect (CDC) ─ Kafka ─┬─ consumidor Python ─ MinIO (arquivo bruto)
-MySQL ──────┘                                  └─ ClickHouse (bruto consultável)
-                                                              │
-                                                         dbt Core
-                                                              │
-                                                ClickHouse (publicação)
-                                                              │
-                                                          Metabase
-```
+![Diagrama das quatro camadas conceituais e dos componentes da stack local, do PostgreSQL e MySQL até os painéis no Metabase.](docs/architecture/data-foundation-flow.svg)
+
+*O diagrama mostra também que MinIO e ClickHouse consomem o fluxo de forma independente, e que o isolamento por tenant deve ser aplicado no ClickHouse, não apenas como filtro visual no painel.*
 
 ### Cenário de dados sintéticos
 
@@ -701,41 +693,178 @@ Repita exatamente o comando de replay com o mesmo target e objeto. O resultado d
 
 **Camada conceitual:** 3 — Transformação e publicação. **Foco:** aplicar definições explícitas de negócio e publicar conjuntos estáveis para consumo.
 
-**[ ] Card 5.1 — Projeto dbt e conexão com ClickHouse**
+Esta camada transforma os eventos brutos em dados organizados e métricas com significado para o negócio. O **dbt Core** será usado para declarar essas transformações em modelos SQL versionáveis, explicitar as dependências entre eles e executar testes de qualidade. Assim, regras como o que conta como pedido pago ficam documentadas e reproduzíveis, em vez de espalhadas por consultas ou painéis. O dbt não captura mudanças das origens nem substitui o armazenamento bruto; ele lê os dados já disponíveis no ClickHouse e constrói os conjuntos derivados.
 
-Criar um projeto dbt Core usando `dbt-clickhouse`, com configurações por variável de ambiente e arquivos de exemplo sem credenciais reais. Declarar a tabela `raw` como fonte dbt e separar os modelos em `staging`, `business` e `published`. Permitir selecionar por configuração a fonte normal ou a fonte de replay, sem duplicar os modelos de transformação.
+O adaptador **`dbt-clickhouse`** conecta o dbt ao ClickHouse e permite que os modelos sejam compilados e executados nesse banco. O **ClickHouse** é, portanto, a fonte dos eventos brutos e o destino das tabelas transformadas. Essa separação mantém os bancos transacionais fora do caminho analítico: as consultas e regras desta camada operam sobre `raw` ou sobre a área isolada de replay, sem ler diretamente PostgreSQL ou MySQL.
 
-Adicionar comandos documentados para validar a conexão e compilar os modelos. O dbt deve conectar apenas ao ClickHouse; não ler diretamente os bancos transacionais.
+Os modelos serão separados em três grupos com responsabilidades distintas: **`staging`** interpreta e normaliza os envelopes CDC; **`business`** aplica regras e combina entidades conforme o cenário; **`published`** apresenta tabelas e métricas estáveis para consumo pela camada seguinte. A seleção configurável entre os dados contínuos de `raw` e os dados reconstruídos por replay permite executar a mesma transformação sobre ambas as entradas, validar uma reconstrução e comparar resultados sem duplicar regras de negócio.
 
-**Concluído quando:** `dbt debug` conecta ao ClickHouse, `dbt compile` conclui e a fonte `raw` aparece no catálogo do projeto dbt.
+**[OK] Card 5.1 — Projeto dbt e conexão com ClickHouse**
 
-**[ ] Card 5.2 — Estado atual de clientes e pedidos**
+O projeto dbt Core está em `transform/dbt` e usa `dbt-clickhouse` para se conectar ao ClickHouse pela rede interna do Docker. O container do dbt está no perfil Compose `tools`; ele só depende do ClickHouse e não conecta a PostgreSQL, MySQL, Kafka ou MinIO. O perfil e as credenciais são lidos de variáveis de ambiente e não ficam gravados no projeto dbt.
 
-Criar modelos de staging para interpretar os envelopes CDC de `customers` e `orders`. Para cada chave de origem, calcular o estado mais recente usando o horário da mudança e os metadados de partição/offset como desempate. Snapshot deve ser tratado como estado inicial; eventos de exclusão devem remover o registro do estado atual.
+O projeto declara `raw.cdc_events` como fonte lógica `source('cdc', 'cdc_events')`. `DBT_SOURCE_DATABASE` seleciona o database de origem e aceita `raw` ou `replay`; a fonte é definida uma única vez para que os próximos modelos possam consumir qualquer uma dessas áreas. Os diretórios `models/staging`, `models/business` e `models/published` reservam a separação por responsabilidade que será preenchida nos cards seguintes. O database `analytics` é o destino dos futuros modelos dbt.
 
-Normalizar tipos e nomes de campos. Não propagar `email` nem outros campos não necessários. Manter `tenant_id` para permitir validações e consumo isolado.
+Os comandos `make dbt-debug`, `make dbt-compile` e `make dbt-sources` validam, respectivamente, o perfil/conexão, a compilação e a presença da fonte no projeto.
 
-**Concluído quando:** os modelos representam o estado atual após snapshot, inserção, atualização e exclusão; cada chave tem no máximo um registro ativo; nenhuma consulta dos modelos encontra `email`.
+**Concluído quando:** `dbt debug` conecta ao ClickHouse, `dbt compile` conclui e `dbt ls --resource-type source` lista a fonte `cdc.cdc_events`.
 
-**[ ] Card 5.3 — Modelo de negócio e contrato publicado**
+#### Validar o Card 5.1
 
-Criar um modelo de negócio que combine clientes e pedidos pelas chaves definidas no cenário. Publicar uma tabela `published.daily_paid_orders` com o grão de uma linha por `tenant_id` e dia de criação do pedido, contendo contagem de pedidos pagos e soma de `total_amount`.
+Com a stack iniciada e o arquivo `.env` criado:
 
-Definir no próprio projeto dbt a descrição dos campos e a regra da métrica: somente pedidos no estado atual `paid` entram nos indicadores; o dia é derivado de `created_at`. O modelo publicado deve conter `tenant_id` e apenas colunas necessárias ao consumo.
+```bash
+make config
+make dbt-debug
+make dbt-compile
+make dbt-sources
+```
+
+`dbt-debug` deve terminar com `Connection test: [OK]`; `dbt-compile` deve concluir sem erro; `dbt-sources` deve listar `source:data_foundation.cdc.cdc_events`. Para validar a seleção da área de replay, inicialize-a, compile com a variável temporariamente sobrescrita e confira a relação resolvida no manifesto:
+
+```bash
+make init-clickhouse-replay
+DBT_SOURCE_DATABASE=replay make dbt-compile
+python3 -c 'import json; source=next(iter(json.load(open("transform/dbt/target/manifest.json"))["sources"].values())); print(source["relation_name"]); assert source["schema"] == "replay"'
+```
+
+O comando deve imprimir `` `replay`.`cdc_events` ``. A sobrescrita vale apenas para essa execução; as execuções normais continuam usando `DBT_SOURCE_DATABASE=raw` do `.env`.
+
+**[OK] Card 5.2 — Estado atual de clientes e pedidos**
+
+Os modelos `stg_customers` e `stg_orders` transformam os envelopes CDC em uma linha por chave com o estado atual. O modelo efêmero `stg_cdc_events` centraliza a leitura da fonte e os metadados comuns. Eventos Debezium `r` do snapshot são tratados como estado inicial; para cada chave, o ranking usa o timestamp do evento de origem e, em caso de empate, partição e offset Kafka. Eventos `d` participam do ranking como marcadores de exclusão e só são removidos depois de determinar o evento mais recente, evitando que um estado antigo volte a aparecer. Tombstones Kafka, que não têm payload, não representam uma alteração adicional de estado e são ignorados.
+
+Os campos são normalizados: timestamps do MySQL, serializados como microssegundos desde Unix, e timestamps ISO do PostgreSQL viram `DateTime64` em UTC; `total_amount` vira decimal de duas casas. Os modelos mantêm `tenant_id` e apenas os campos necessários, sem selecionar nem propagar `email`. Quando a origem é `replay`, `DBT_REPLAY_TARGET` limita a leitura a um único target, para não misturar reprocessamentos diferentes.
+
+**Concluído quando:** os modelos representam o estado atual após snapshot, inserção, atualização e exclusão; cada chave tem no máximo um registro ativo; timestamps e valores monetários têm tipos normalizados; nenhuma consulta dos modelos encontra `email`.
+
+#### Validar o Card 5.2
+
+Com `DBT_SOURCE_DATABASE=raw` no `.env`, execute os modelos de staging:
+
+```bash
+make dbt-run-staging
+```
+
+Confirme as quantidades e que nenhum `customer_id` ou `order_id` aparece mais de uma vez:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT '\''customers'\'' AS model, count() AS rows FROM analytics.stg_customers UNION ALL SELECT '\''orders'\'', count() FROM analytics.stg_orders"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT customer_id, count() AS duplicate_rows FROM analytics.stg_customers GROUP BY customer_id HAVING count() > 1 UNION ALL SELECT order_id, count() FROM analytics.stg_orders GROUP BY order_id HAVING count() > 1"'
+```
+
+A primeira consulta deve retornar linhas para os dois modelos. A segunda não deve retornar registros. Valide o tratamento de exclusão e a ausência do campo proibido:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT count() AS deleted_customer_rows FROM analytics.stg_customers WHERE customer_id IN (9001, 9901, 9998)"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT database, table, name FROM system.columns WHERE database = '\''analytics'\'' AND table IN ('\''stg_customers'\'', '\''stg_orders'\'') AND name = '\''email'\''"'
+```
+
+O cliente de teste excluído não deve aparecer; a consulta do catálogo não deve retornar colunas `email`. Para executar sobre um replay isolado, inicialize a área e informe um target existente ao executar os modelos:
+
+```bash
+make init-clickhouse-replay
+DBT_SOURCE_DATABASE=replay DBT_REPLAY_TARGET=card43-live make dbt-run-staging
+```
+
+O target selecionado não deve incluir eventos de outros replays. Para voltar aos dados contínuos, execute `DBT_SOURCE_DATABASE=raw make dbt-run-staging`; `raw` também é o padrão do Compose quando a variável não está definida.
+
+**[OK] Card 5.3 — Modelo de negócio e contrato publicado**
+
+O modelo `business.business_orders` combina o estado atual dos pedidos e clientes por `tenant_id` e `customer_id`, evitando relacionar registros de tenants diferentes. O modelo publicado `published.daily_paid_orders` agrega os pedidos pelo `tenant_id` e pelo dia UTC de `created_at`, incluindo somente pedidos cujo estado atual é `paid`. `paid_order_count` contém a contagem e `paid_order_amount` contém a soma de `total_amount`.
+
+O database `published` é criado por `warehouse/clickhouse/005_published.sql`. O projeto dbt usa um macro de nome de schema para materializar o modelo no database solicitado, em vez de prefixá-lo com `analytics`; assim, a relação final é exatamente `published.daily_paid_orders`. As descrições do modelo e das colunas ficam em YAML junto dos modelos. A tabela publicada contém apenas `tenant_id`, dia, contagem e valor, sem dados pessoais desnecessários.
+
+O comando `make dbt-run-publication` executa os modelos de negócio e publicação; pode ser repetido após uma mudança CDC para atualizar a tabela.
 
 **Concluído quando:** a métrica calculada corresponde aos dados seed conhecidos, uma alteração de status reflete no indicador após rodar dbt e o schema publicado não contém dados pessoais desnecessários.
 
-**[ ] Card 5.4 — Testes de qualidade e contrato**
+#### Validar o Card 5.3
 
-Adicionar testes dbt para exigir `tenant_id`, datas e métricas não nulas; unicidade da chave do grão publicado (`tenant_id` + dia); valores de status aceitos no staging; e consistência entre pedidos e clientes quando aplicável.
+Com `DBT_SOURCE_DATABASE=raw` no `.env`, execute os modelos:
 
-Adicionar uma validação explícita que falhe se `tenant_id` estiver ausente no conjunto publicado. Documentar os testes executados com `dbt test` e garantir que uma falha retorne código de saída diferente de zero.
+```bash
+make dbt-run-staging
+make dbt-run-publication
+```
+
+Consulte a tabela publicada e compare com os valores esperados dos seeds:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT tenant_id, order_day, paid_order_count, paid_order_amount FROM published.daily_paid_orders ORDER BY tenant_id, order_day FORMAT TSVWithNames"'
+```
+
+Com os seeds atuais, o resultado esperado são quatro linhas: `tenant-alpha` em 2026-02-01 com 1 pedido e 149.90; `tenant-alpha` em 2026-02-02 com 1 pedido e 220.50; `tenant-beta` em 2026-02-03 com 1 pedido e 510.00; e `tenant-beta` em 2026-02-04 com 1 pedido e 89.95. Pedidos `pending` não devem aparecer.
+
+Confirme o grão e que o contrato publicado não expõe outras colunas:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT tenant_id, order_day, count() AS rows FROM published.daily_paid_orders GROUP BY tenant_id, order_day HAVING count() > 1"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "DESCRIBE TABLE published.daily_paid_orders"'
+```
+
+A consulta de duplicidade não deve retornar linhas; a tabela deve conter somente `tenant_id`, `order_day`, `paid_order_count` e `paid_order_amount`. Para validar a atualização de uma métrica, altere o status de um pedido de `pending` para `paid` na origem PostgreSQL conforme os passos do Card 2.1, aguarde o CDC chegar a `raw.cdc_events`, e rode novamente `make dbt-run-staging` e `make dbt-run-publication`. O total do dia/tenant correspondente deve aumentar pelo `total_amount` do pedido; ao reverter a alteração e rodar dbt novamente, o indicador deve voltar ao valor anterior.
+
+**[OK] Card 5.4 — Testes de qualidade e contrato**
+
+Os arquivos YAML do projeto declaram testes dbt para exigir que o status em `stg_orders` não seja nulo e pertença a `pending` ou `paid`, e para exigir `tenant_id`, `order_day`, contagem e valor não nulos na tabela publicada. Testes singulares verificam explicitamente que `tenant_id` está preenchido, que o grão (`tenant_id` + `order_day`) é único e que cada pedido atual do staging tem um cliente correspondente no mesmo tenant.
+
+O comando `make dbt-test` executa `dbt test`. Uma violação faz o dbt retornar código diferente de zero e identifica o modelo/regra no resultado do teste.
 
 **Concluído quando:** os testes passam com os dados seed; remover ou corromper um campo obrigatório faz a validação falhar com mensagem que identifica o modelo e a regra violada.
+
+#### Validar o Card 5.4
+
+Execute os modelos e os testes:
+
+```bash
+make dbt-run-staging
+make dbt-run-publication
+make dbt-test
+```
+
+O comando deve terminar com todos os testes `PASS`. Para conferir que a validação explícita de tenant também falha quando encontra um tenant vazio, insira temporariamente uma linha inválida e execute apenas esse teste:
+
+> **Atenção:** neste teste negativo, `FAIL 1` e código de saída `1` são esperados. `Got 1 result` confirma que a regra detectou a linha inválida; isso não indica que a implementação do teste esteja quebrada.
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' <<'SQL'
+INSERT INTO published.daily_paid_orders
+    (tenant_id, order_day, paid_order_count, paid_order_amount)
+VALUES
+    ('', toDate('2099-01-01'), 1, 1);
+SQL
+
+docker compose -p data-foundation --env-file .env --profile tools run --rm dbt \
+  test --select assert_daily_paid_orders_has_tenant_id
+```
+
+Esse teste deve falhar com código de saída diferente de zero e identificar `assert_daily_paid_orders_has_tenant_id`. Após a validação negativa, recrie a publicação para remover a linha temporária:
+
+```bash
+make dbt-run-publication
+```
 
 ### Epic 6 — Consumo analítico e isolamento
 
 **Camada conceitual:** 4 — Consumo analítico. **Foco:** disponibilizar os dados publicados a pessoas e aplicações, aplicando também as preocupações transversais de acesso e isolamento entre clientes.
+
+Esta camada transforma os dados publicados em informações que possam ser consultadas e usadas para apoiar decisões. O Metabase Open Source oferece uma interface local para explorar os indicadores e montar painéis sem criar uma aplicação de BI própria. Ele consulta a tabela publicada no ClickHouse, onde as regras de negócio já foram centralizadas pelo dbt; assim, o painel apresenta os resultados sem recalcular por conta própria o que significa um pedido pago ou como agregar os valores.
+
+O usuário de conexão do Metabase terá somente permissão de leitura nos objetos de `published`. Isso limita o impacto de consultas e impede que o painel acesse dados brutos ou altere o warehouse. No Card 6.1, o filtro por `tenant_id` serve para explorar e comparar os resultados por cliente no painel interno; sozinho, esse filtro não é uma fronteira de segurança.
+
+O tenant representa cada cliente/organização atendido pelo cenário. Como os dados de vários tenants compartilham as mesmas tabelas, o Card 6.2 testa a separação no próprio ClickHouse por meio de usuários e políticas de linha: cada usuário de teste deve enxergar somente o tenant autorizado, mesmo consultando a tabela sem informar um filtro. Isso simula uma regra de acesso no motor analítico, não um produto multi-tenant completo: o protótipo não terá autenticação de clientes nem exposição externa.
 
 **[ ] Card 6.1 — Metabase e painel interno**
 
@@ -756,6 +885,14 @@ Manter o usuário do Metabase como consumidor interno de leitura da área public
 ### Epic 7 — Operação local e validação ponta a ponta
 
 **Foco transversal:** operar e validar a integração das Camadas 1–4 em conjunto; este epic não representa uma camada de dados específica.
+
+Este epic não adiciona uma nova camada de dados: ele torna o fluxo inteiro reproduzível, verificável e recuperável no ambiente local. Cada componente operacional tem um papel complementar:
+
+- **Docker Compose** mantém os serviços, redes, volumes e verificações de saúde definidos de forma reproduzível; é a forma de iniciar e inspecionar a stack sem depender de um orquestrador externo.
+- **Makefile** oferece comandos consistentes para as operações frequentes e ajuda a explicitar a ordem entre elas, reduzindo a necessidade de lembrar comandos longos e detalhes de cada ferramenta. Ele coordena as etapas, mas não é um scheduler: captura CDC continua e dbt é executado sob demanda.
+- **Script de validação ponta a ponta** verifica contratos observáveis entre as camadas com dados sintéticos — da captura até o painel — e identifica a etapa que falhou. Isso valida a integração, além de provar isoladamente que cada serviço iniciou.
+- **Kafka e Debezium Connect** são exercitados para confirmar a captura e o transporte das mudanças; o arquivador e o **MinIO** verificam a persistência do histórico e a retomada do consumo; o **ClickHouse** recebe os dados para consulta, enquanto **dbt** reconstrói e testa as métricas publicadas. O **Metabase** é o ponto de consumo final a validar.
+- **Offsets, objetos imutáveis e replay** permitem testar recuperação sem buscar os dados novamente nas origens: eventos não confirmados podem ser reprocessados, o arquivo bruto preserva o histórico e o replay reconstrói uma área isolada para comparar os resultados publicados.
 
 **[ ] Card 7.1 — Comandos operacionais e ordem de execução**
 

@@ -1,0 +1,18 @@
+version: 2
+
+models:
+  - name: business_orders
+    description: Pedidos atuais associados a clientes pelo tenant e pela chave do cliente.
+    columns:
+      - name: tenant_id
+        description: Tenant ao qual pertencem o pedido e o cliente relacionado.
+      - name: order_id
+        description: Identificador do pedido na origem transacional.
+      - name: customer_id
+        description: Identificador do cliente associado ao pedido dentro do tenant.
+      - name: status
+        description: Estado atual do pedido.
+      - name: total_amount
+        description: Valor atual do pedido na moeda do cenário.
+      - name: created_at
+        description: Data e hora UTC de criação do pedido.

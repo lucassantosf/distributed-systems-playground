@@ -5,7 +5,7 @@ PROJECT_NAME ?= data-foundation
 COMPOSE ?= docker compose -p $(PROJECT_NAME)
 ENV_FILE := .env
 
-.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
+.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay init-clickhouse-dbt init-clickhouse-published build-dbt dbt-debug dbt-compile dbt-sources dbt-run-staging dbt-run-publication dbt-test build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
 
 help:
 	@printf '%s\n' \
@@ -26,6 +26,15 @@ help:
 		'  make init-clickhouse-raw    Criar idempotentemente a tabela bruta no ClickHouse' \
 		'  make init-clickhouse-kafka  Iniciar ingestão contínua de Kafka para ClickHouse' \
 		'  make init-clickhouse-replay Criar a área e o registro de replay no ClickHouse' \
+		'  make init-clickhouse-dbt    Criar o database de destino do dbt no ClickHouse' \
+		'  make init-clickhouse-published Criar o database published no ClickHouse' \
+		'  make build-dbt              Construir a imagem local do dbt e dbt-clickhouse' \
+		'  make dbt-debug              Validar conexão e perfil dbt/ClickHouse' \
+		'  make dbt-compile            Compilar os modelos dbt' \
+		'  make dbt-sources            Listar as fontes declaradas no projeto dbt' \
+		'  make dbt-run-staging        Executar os modelos da camada staging' \
+		'  make dbt-run-publication    Executar os modelos de negócio e publicação' \
+		'  make dbt-test               Executar os testes dbt de qualidade e contrato' \
 		'  make replay-archive OBJECT=... [REPLAY_TARGET=sandbox] Reproduzir objeto MinIO' \
 		'  make build-archiver         Construir a imagem do arquivador e ferramentas' \
 		'  make start-archiver         Iniciar o consumidor Kafka que arquiva no MinIO' \
@@ -107,6 +116,37 @@ init-clickhouse-replay: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
 		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
 		< warehouse/clickhouse/003_replay.sql
+
+init-clickhouse-dbt: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
+		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
+		< warehouse/clickhouse/004_analytics.sql
+
+init-clickhouse-published: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
+		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
+		< warehouse/clickhouse/005_published.sql
+
+build-dbt: check-env
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools build dbt
+
+dbt-debug: check-env build-dbt init-clickhouse-dbt
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt debug
+
+dbt-compile: check-env build-dbt init-clickhouse-dbt
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt compile
+
+dbt-sources: check-env build-dbt init-clickhouse-dbt
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt ls --resource-type source
+
+dbt-run-staging: check-env build-dbt init-clickhouse-dbt
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt run --select path:models/staging
+
+dbt-run-publication: check-env build-dbt init-clickhouse-dbt init-clickhouse-published
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt run --select path:models/business path:models/published
+
+dbt-test: check-env build-dbt init-clickhouse-dbt init-clickhouse-published
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt test
 
 build-archiver: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture build archiver

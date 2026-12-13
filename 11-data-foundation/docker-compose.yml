@@ -211,6 +211,29 @@ services:
       minio:
         condition: service_healthy
 
+  dbt:
+    build:
+      context: ./transform/dbt
+      dockerfile: Dockerfile
+    profiles:
+      - tools
+    working_dir: /usr/app
+    volumes:
+      - ./transform/dbt:/usr/app
+    environment:
+      DBT_PROFILES_DIR: /usr/app
+      DBT_SOURCE_DATABASE: ${DBT_SOURCE_DATABASE:-raw}
+      DBT_REPLAY_TARGET: ${DBT_REPLAY_TARGET:-sandbox}
+      DBT_CLICKHOUSE_HOST: clickhouse
+      DBT_CLICKHOUSE_PORT: 8123
+      DBT_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-foundation}
+      DBT_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-foundation_local_only}
+    networks:
+      - data-network
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
   archiver:
     build:
       context: ./capture/archiver

@@ -1,0 +1,22 @@
+version: 2
+
+models:
+  - name: daily_paid_orders
+    description: Métricas diárias de pedidos pagos, agregadas por tenant e dia de criação.
+    columns:
+      - name: tenant_id
+        description: Tenant ao qual pertencem os pedidos agregados.
+        data_tests:
+          - not_null
+      - name: order_day
+        description: Dia UTC derivado do created_at do pedido.
+        data_tests:
+          - not_null
+      - name: paid_order_count
+        description: Quantidade de pedidos cujo estado atual é paid nesse tenant e dia.
+        data_tests:
+          - not_null
+      - name: paid_order_amount
+        description: Soma de total_amount dos pedidos pagos nesse tenant e dia.
+        data_tests:
+          - not_null

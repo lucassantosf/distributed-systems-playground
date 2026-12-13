@@ -1,0 +1,12 @@
+version: 2
+
+models:
+  - name: stg_orders
+    description: Estado atual normalizado dos pedidos, após aplicar a sequência de eventos CDC.
+    columns:
+      - name: status
+        description: Estado atual do pedido na origem transacional.
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ['pending', 'paid']
