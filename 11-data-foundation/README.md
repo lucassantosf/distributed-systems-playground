@@ -866,7 +866,7 @@ O usuário de conexão do Metabase terá somente permissão de leitura nos objet
 
 O tenant representa cada cliente/organização atendido pelo cenário. Como os dados de vários tenants compartilham as mesmas tabelas, o Card 6.2 testa a separação no próprio ClickHouse por meio de usuários e políticas de linha: cada usuário de teste deve enxergar somente o tenant autorizado, mesmo consultando a tabela sem informar um filtro. Isso simula uma regra de acesso no motor analítico, não um produto multi-tenant completo: o protótipo não terá autenticação de clientes nem exposição externa.
 
-**[ ] Card 6.1 — Metabase e painel interno**
+**[OK] Card 6.1 — Metabase e painel interno**
 
 Adicionar Metabase Open Source ao Compose com armazenamento persistente para sua configuração. Conectar o Metabase ao ClickHouse usando um usuário somente leitura com acesso apenas aos objetos `published`.
 
@@ -874,13 +874,124 @@ Criar um painel de demonstração com contagem de pedidos pagos e valor total po
 
 **Concluído quando:** o painel abre localmente, apresenta os valores esperados e o usuário de conexão não consegue ler `raw` nem alterar dados no ClickHouse.
 
-**[ ] Card 6.2 — Validação de isolamento entre tenants**
+#### Validar o Card 6.1
+
+Suba a stack e execute dbt para garantir que a tabela publicada existe:
+
+```bash
+make up
+make seed
+make validate-seeds
+make configure-postgres-cdc
+make register-postgres-cdc
+make configure-mysql-cdc
+make register-mysql-cdc
+make init-clickhouse-kafka
+make start-archiver
+make dbt-run-publication
+make configure-metabase-user
+```
+
+Abra <http://localhost:3000>. Na primeira execução, crie a conta administrativa local do Metabase. Depois, adicione um banco de dados:
+
+- Engine: `ClickHouse`
+- Nome: `Data Foundation`
+- Host: `clickhouse`
+- Porta: `8123`
+- Database: `published`
+- Username: o valor de `METABASE_CLICKHOUSE_USER` no `.env`
+- Password: o valor de `METABASE_CLICKHOUSE_PASSWORD` no `.env`
+- Security: desativada, pois a conexão é exclusivamente pela rede Docker local
+
+No menu do Metabase, crie uma pergunta baseada na tabela `published.daily_paid_orders`. Use as colunas diretamente: sem SQL próprio, soma `paid_order_amount`, conte `paid_order_count` e agrupe por `order_day` e `tenant_id`. Adicione um filtro opcional por `tenant_id` e monte um dashboard com os resultados esperados dos seeds. A porta pode ser alterada pela variável `METABASE_PORT`.
+
+Confirme que o usuário Metabase não possui acesso ao banco bruto nem permite escrita:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$METABASE_CLICKHOUSE_USER" --password "$METABASE_CLICKHOUSE_PASSWORD" --query "SELECT tenant_id, order_day, paid_order_count, paid_order_amount FROM published.daily_paid_orders ORDER BY tenant_id, order_day FORMAT TSVWithNames"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$METABASE_CLICKHOUSE_USER" --password "$METABASE_CLICKHOUSE_PASSWORD" --query "SELECT count() FROM raw.cdc_events"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user "$METABASE_CLICKHOUSE_USER" --password "$METABASE_CLICKHOUSE_PASSWORD" --query "INSERT INTO published.daily_paid_orders VALUES ('\''tenant-invalid'\'', today(), 1, 1)"'
+```
+
+O primeiro comando deve mostrar as quatro linhas esperadas. O segundo deve terminar com acesso negado. O terceiro deve falhar por `readonly` ou por ausência de privilégio; a tabela publicada não deve receber uma linha inválida.
+
+**[OK] Card 6.2 — Validação de isolamento entre tenants**
 
 Criar no ClickHouse papéis/usuários de demonstração por tenant e políticas de linha que restrinjam consultas à respectiva `tenant_id`. Validar cada usuário diretamente no ClickHouse com consultas que tentem acessar registros de ambos os tenants.
 
 Manter o usuário do Metabase como consumidor interno de leitura da área publicada. Documentar que o protótipo não implementa login de cliente nem autoriza acesso externo; a validação de isolamento deste card é feita no motor analítico.
 
 **Concluído quando:** cada usuário de teste só enxerga as linhas do tenant permitido, consultas sem tenant não expõem dados de outro tenant para esses usuários e as políticas são reproduzíveis após reinício do ClickHouse.
+
+#### Validar o Card 6.2
+
+Configure os usuários e as políticas de linha após publicar os dados:
+
+```bash
+make dbt-run-publication
+make configure-tenant-isolation
+```
+
+O comando cria um usuário, um papel e uma política para `tenant-alpha` e outro conjunto para `tenant-beta`. As credenciais ficam em:
+
+```text
+TENANT_ALPHA_CLICKHOUSE_USER
+TENANT_ALPHA_CLICKHOUSE_PASSWORD
+TENANT_BETA_CLICKHOUSE_USER
+TENANT_BETA_CLICKHOUSE_PASSWORD
+```
+
+Valide o usuário de `tenant-alpha`:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "SELECT tenant_id, order_day, paid_order_count, paid_order_amount FROM published.daily_paid_orders ORDER BY tenant_id, order_day FORMAT TSVWithNames"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "SELECT DISTINCT tenant_id FROM published.daily_paid_orders"'
+```
+
+Os dois comandos devem retornar somente `tenant-alpha`. Valide o usuário de `tenant-beta`:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_beta --password tenant_beta_local_only --query "SELECT tenant_id, order_day, paid_order_count, paid_order_amount FROM published.daily_paid_orders ORDER BY tenant_id, order_day FORMAT TSVWithNames"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_beta --password tenant_beta_local_only --query "SELECT DISTINCT tenant_id FROM published.daily_paid_orders"'
+```
+
+Os dois comandos devem retornar somente `tenant-beta`. Uma consulta explícita a outro tenant também deve ser vazia:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "SELECT * FROM published.daily_paid_orders WHERE tenant_id = '\''tenant-beta'\''"'
+```
+
+Confirme que a política também impede leitura bruta e escrita:
+
+```bash
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "SELECT count() FROM raw.cdc_events"'
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "INSERT INTO published.daily_paid_orders VALUES ('\''tenant-alpha'\'', today(), 1, 1)"'
+```
+
+Ambas devem ser negadas. Reinicie o ClickHouse e aplique novamente o setup para confirmar persistência e reprodução:
+
+```bash
+docker compose -p data-foundation --env-file .env restart clickhouse
+make configure-tenant-isolation
+
+docker compose -p data-foundation --env-file .env exec -T clickhouse sh -ec \
+  'clickhouse-client --user tenant_alpha --password tenant_alpha_local_only --query "SELECT DISTINCT tenant_id FROM published.daily_paid_orders"'
+```
 
 ### Epic 7 — Operação local e validação ponta a ponta
 

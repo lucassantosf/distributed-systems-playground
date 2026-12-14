@@ -5,7 +5,7 @@ PROJECT_NAME ?= data-foundation
 COMPOSE ?= docker compose -p $(PROJECT_NAME)
 ENV_FILE := .env
 
-.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay init-clickhouse-dbt init-clickhouse-published build-dbt dbt-debug dbt-compile dbt-sources dbt-run-staging dbt-run-publication dbt-test build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
+.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay init-clickhouse-dbt init-clickhouse-published configure-metabase-user configure-tenant-isolation build-dbt dbt-debug dbt-compile dbt-sources dbt-run-staging dbt-run-publication dbt-test build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
 
 help:
 	@printf '%s\n' \
@@ -28,6 +28,8 @@ help:
 		'  make init-clickhouse-replay Criar a área e o registro de replay no ClickHouse' \
 		'  make init-clickhouse-dbt    Criar o database de destino do dbt no ClickHouse' \
 		'  make init-clickhouse-published Criar o database published no ClickHouse' \
+		'  make configure-metabase-user Criar o usuário de leitura do Metabase no published' \
+		'  make configure-tenant-isolation Criar usuários e políticas de linha por tenant' \
 		'  make build-dbt              Construir a imagem local do dbt e dbt-clickhouse' \
 		'  make dbt-debug              Validar conexão e perfil dbt/ClickHouse' \
 		'  make dbt-compile            Compilar os modelos dbt' \
@@ -126,6 +128,12 @@ init-clickhouse-published: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T clickhouse sh -ec \
 		'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery' \
 		< warehouse/clickhouse/005_published.sql
+
+configure-metabase-user: check-env init-clickhouse-published
+	@python3 scripts/configure_metabase.py --env-file "$(ENV_FILE)" --project-name "$(PROJECT_NAME)"
+
+configure-tenant-isolation: check-env init-clickhouse-published
+	@python3 scripts/configure_tenant_isolation.py --env-file "$(ENV_FILE)" --project-name "$(PROJECT_NAME)"
 
 build-dbt: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools build dbt
