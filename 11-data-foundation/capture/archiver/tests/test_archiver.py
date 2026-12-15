@@ -5,7 +5,14 @@ import unittest
 from types import SimpleNamespace
 from botocore.exceptions import ClientError
 
-from archiver import object_key, put_immutable_object, serialize_record
+from archiver import (
+    ArchivedRecord,
+    PendingBatch,
+    flush_batch,
+    object_key,
+    put_immutable_object,
+    serialize_record,
+)
 from inspect_archive import ArchiveValidationError, validate_object
 from replay_archive import ReplayConflictError, replay_object, validate_target
 
@@ -81,6 +88,19 @@ class FakeArchiveS3:
         return {"Body": io.BytesIO(self.body)}
 
 
+class FakeConsumer:
+    def __init__(self, s3, commit_results):
+        self.s3 = s3
+        self.commit_results = list(commit_results)
+        self.commits = []
+
+    def commit(self, *, offsets, asynchronous):
+        if not self.s3.objects:
+            raise AssertionError("Offset committed before the archive object was stored.")
+        self.commits.append((offsets, asynchronous))
+        return self.commit_results.pop(0)
+
+
 class FakeReplayClient:
     def __init__(self):
         self.events = []
@@ -137,6 +157,65 @@ class FakeReplayClient:
 
 
 class ArchiverTests(unittest.TestCase):
+    def archive_batch(self):
+        message = FakeMessage(
+            topic="cdc.public.orders",
+            offset=8,
+            key=b'{"order_id":5002}',
+            value=b'{"op":"u","after":{"order_id":5002,"status":"paid"}}',
+        )
+        line = serialize_record(message)
+        return PendingBatch(
+            started_at=0,
+            records=[
+                ArchivedRecord(
+                    topic=message.topic(),
+                    partition=message.partition(),
+                    offset=message.offset(),
+                    line=line,
+                )
+            ],
+            byte_count=len(line),
+        )
+
+    def test_failed_commit_retries_immutable_upload_before_acknowledging(self):
+        s3 = FakeS3()
+        consumer = FakeConsumer(
+            s3,
+            [
+                [SimpleNamespace(error=RuntimeError("commit failed"))],
+                [SimpleNamespace(error=None)],
+            ],
+        )
+        batch = self.archive_batch()
+
+        with self.assertRaisesRegex(RuntimeError, "Falha ao confirmar o offset"):
+            flush_batch(consumer, s3, "raw", batch)
+
+        self.assertEqual(len(s3.objects), 1)
+        self.assertEqual(len(consumer.commits), 1)
+
+        flush_batch(consumer, s3, "raw", batch)
+
+        self.assertEqual(len(s3.objects), 1)
+        self.assertEqual(len(consumer.commits), 2)
+        self.assertEqual(consumer.commits[-1][0][0].offset, 9)
+
+    def test_upload_failure_does_not_commit_consumer_offset(self):
+        class FailingS3(FakeS3):
+            def put_object(self, *, Bucket, Key, Body, **kwargs):
+                if Bucket != "raw" or not Key or not Body or kwargs.get("IfNoneMatch") != "*":
+                    raise AssertionError("Unexpected immutable upload request.")
+                raise RuntimeError("simulated MinIO failure")
+
+        s3 = FailingS3()
+        consumer = FakeConsumer(s3, [[SimpleNamespace(error=None)]])
+
+        with self.assertRaisesRegex(RuntimeError, "simulated MinIO failure"):
+            flush_batch(consumer, s3, "raw", self.archive_batch())
+
+        self.assertEqual(consumer.commits, [])
+
     def test_serializes_event_and_preserves_tombstone_metadata(self):
         message = FakeMessage(
             value=None,

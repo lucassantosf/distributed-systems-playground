@@ -1005,7 +1005,7 @@ Este epic não adiciona uma nova camada de dados: ele torna o fluxo inteiro repr
 - **Kafka e Debezium Connect** são exercitados para confirmar a captura e o transporte das mudanças; o arquivador e o **MinIO** verificam a persistência do histórico e a retomada do consumo; o **ClickHouse** recebe os dados para consulta, enquanto **dbt** reconstrói e testa as métricas publicadas. O **Metabase** é o ponto de consumo final a validar.
 - **Offsets, objetos imutáveis e replay** permitem testar recuperação sem buscar os dados novamente nas origens: eventos não confirmados podem ser reprocessados, o arquivo bruto preserva o histórico e o replay reconstrói uma área isolada para comparar os resultados publicados.
 
-**[ ] Card 7.1 — Comandos operacionais e ordem de execução**
+**[OK] Card 7.1 — Comandos operacionais e ordem de execução**
 
 Completar o `Makefile` com comandos para subir e verificar a stack, aplicar seeds, registrar/verificar conectores, iniciar o arquivador, executar `dbt build` e executar a validação ponta a ponta. Cada comando deve falhar explicitamente e retornar código diferente de zero quando uma dependência ou etapa falhar.
 
@@ -1013,7 +1013,54 @@ Documentar a ordem de primeira execução e de execução diária. Não adiciona
 
 **Concluído quando:** uma pessoa consegue seguir apenas os comandos e instruções do README para subir a stack, processar os dados e consultar o painel, sem configurar serviços externos.
 
-**[ ] Card 7.2 — Validação ponta a ponta**
+#### Operação da stack
+
+Configure o arquivo local de ambiente e valide a definição antes de iniciar os serviços:
+
+```bash
+cp .env.example .env
+make config
+make up
+make check-stack
+```
+
+`make status` mostra o estado atual dos containers; `make check-stack` falha se algum serviço principal estiver ausente, parado ou sem healthcheck saudável.
+
+Na primeira execução, prepare as fontes, a ingestão contínua e o arquivamento nesta ordem:
+
+```bash
+make seed
+make validate-seeds
+make init-clickhouse-kafka
+make register-postgres-cdc
+make register-mysql-cdc
+make verify-connectors
+make start-archiver
+```
+
+Os conectores mantêm a captura CDC ativa; o arquivador também permanece em execução como consumidor local. Aguarde os eventos de snapshot chegarem ao ClickHouse e ao MinIO antes de construir a publicação:
+
+```bash
+make dbt-build
+make configure-metabase-user
+make configure-tenant-isolation
+```
+
+`make dbt-build` executa `dbt build`, incluindo modelos e testes. Na primeira utilização do Metabase, crie a conta administrativa e configure a conexão e o painel conforme a validação do Card 6.1.
+
+Na operação diária, não reaplique os seeds: isso publicaria alterações adicionais nas origens. Verifique os serviços e conectores, valide o arquivo e execute dbt sob demanda, depois que novas alterações CDC tiverem sido consumidas:
+
+```bash
+make check-stack
+make verify-connectors
+make archive-validate
+make dbt-build
+make validate-e2e
+```
+
+`make validate-e2e` exercita o fluxo integrado com os dados sintéticos. Para encerrar apenas o consumidor de arquivo, use `make stop-archiver`; para parar a stack sem remover os dados, use `make down`.
+
+**[OK] Card 7.2 — Validação ponta a ponta**
 
 Criar `scripts/validate_e2e.py` para validar, com dados sintéticos:
 
@@ -1029,10 +1076,70 @@ O script deve imprimir resultado `PASS`/`FAIL` por etapa e encerrar com erro se 
 
 **Concluído quando:** a validação passa desde uma stack recém-iniciada e identifica claramente em qual camada ocorreu uma falha.
 
-**[ ] Card 7.3 — Falhas, recuperação e reconstrução**
+#### Validar o Card 7.2
 
-Documentar e testar cenários de recuperação: reiniciar Kafka Connect, parar e retomar o arquivador, parar e retomar o ClickHouse e executar novamente dbt após corrigir um modelo. Validar que offsets não confirmados sejam reprocessados e que duplicatas não alterem os resultados publicados.
+Com a stack saudável, os dois conectores em `RUNNING`, o arquivador ativo e o isolamento de tenants configurado, execute os testes locais e a validação integrada:
 
-Usar o comando de replay do card 4.3 para reconstruir a tabela bruta do ClickHouse em um destino de teste, sem consultar as fontes. Executar dbt nesse destino e comparar a saída publicada reconstruída com a saída anterior.
+```bash
+make test-e2e
+make validate-e2e
+```
 
-**Concluído quando:** cada cenário tem um comando reproduzível, não perde alterações já capturadas, mantém os dados brutos imutáveis e produz o mesmo resultado analítico após reconstrução.
+O validador confirma os snapshots seed nos bancos de origem, em eventos Kafka `op=r`, no MinIO e em `raw.cdc_events`; executa `dbt build` e verifica os testes, os indicadores esperados, a ausência de `email` e o isolamento dos usuários de cada tenant.
+
+Para testar a atualização, o script muda temporariamente o pedido seed `5002` de `pending` para `paid`, aguarda o evento CDC, reconstrói os modelos e confirma o aumento do indicador. Ao final, restaura o status e o timestamp originais e executa dbt novamente para deixar a publicação nos valores seed. Se ocorrer uma falha durante a mutação, a restauração também é tentada e qualquer falha de limpeza é reportada.
+
+**[OK] Card 7.3 — Falhas, recuperação e reconstrução**
+
+#### Recuperar os conectores após reiniciar Kafka Connect
+
+```bash
+docker compose -p data-foundation --env-file .env restart connect
+# aguarde o serviço ficar healthy: docker compose -p data-foundation --env-file .env ps connect
+make verify-connectors
+```
+
+O serviço pode levar alguns segundos para voltar. Aguarde o healthcheck ficar `healthy` antes de executar `make verify-connectors`; os conectores e suas tasks devem aparecer como `RUNNING`.
+
+#### Recuperar o arquivamento após uma pausa
+
+```bash
+make archive-report
+make stop-archiver
+make validate-e2e
+make start-archiver
+make archive-validate
+make archive-report
+```
+
+Durante a pausa, `make validate-e2e` gera no Kafka as alterações temporárias `paid` e `pending` do pedido seed `5002`, espera a ingestão no ClickHouse e restaura a origem e a publicação. Após retomar o arquivador, confira que o maior offset de `cdc.public.orders` avançou no relatório; use `make archive-list` e `make archive-read OBJECT="CAMINHO_DO_OBJETO"` (substitua pelo caminho listado) para inspecionar os registros recuperados. `make archive-validate` verifica gzip, JSON Lines e offsets de todos os objetos. O arquivador grava o objeto imutável no MinIO antes de confirmar offsets; uma falha de confirmação pode ser repetida sem criar conteúdo divergente.
+
+#### Recuperar o ClickHouse e reconstruir a publicação
+
+```bash
+docker compose -p data-foundation --env-file .env stop clickhouse
+docker compose -p data-foundation --env-file .env up -d --wait clickhouse
+make check-stack
+make dbt-build
+make validate-e2e
+```
+
+Após corrigir um modelo em `transform/dbt/models/`, execute novamente `make dbt-build` e `make validate-e2e` para validar modelos, testes e métricas publicadas. A validação E2E confirma também que os seeds foram restaurados.
+
+#### Reconstruir a partir do MinIO
+
+```bash
+make validate-replay
+```
+
+Esse comando reproduz os objetos MinIO em um target isolado do ClickHouse, repete o replay para testar idempotência, executa dbt sobre a reconstrução, compara as métricas com a publicação anterior e injeta duplicatas para confirmar que a saída não muda. Ao final, reconstrói e valida novamente a publicação `raw`; o replay não consulta as origens.
+
+Testes automatizados dos caminhos de retry, conectores e validador E2E:
+
+```bash
+make test-archiver
+make test-connectors
+make test-e2e
+```
+
+**Validado:** reinício de Connect com ambos os conectores/tasks em `RUNNING`; eventos `paid` e `pending` recuperados pelo arquivador após a pausa; ClickHouse reiniciado e saudável; `dbt build` com 13/13 etapas; E2E em 7/7 etapas; replay com equivalência e estabilidade a duplicatas; 33 objetos/94 eventos MinIO validados.

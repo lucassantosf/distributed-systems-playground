@@ -66,6 +66,32 @@ def redact_secrets(value: object) -> object:
     return value
 
 
+def verify_connector(base_url: str, name: str) -> dict[str, object]:
+    result = request_json(f"{base_url}/connectors/{name}/status")
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Connect retornou um estado inválido para o conector {name}.")
+
+    connector = result.get("connector")
+    tasks = result.get("tasks")
+    if not isinstance(connector, dict) or not isinstance(tasks, list):
+        raise RuntimeError(f"Connect retornou um estado incompleto para o conector {name}.")
+
+    connector_state = connector.get("state")
+    task_states = [task.get("state") for task in tasks if isinstance(task, dict)]
+    if (
+        len(task_states) != len(tasks)
+        or not task_states
+        or connector_state != "RUNNING"
+        or any(state != "RUNNING" for state in task_states)
+    ):
+        raise RuntimeError(
+            f"Conector {name} não está saudável: "
+            f"connector={connector_state!r}, tasks={task_states!r}."
+        )
+
+    return {"name": name, "connector": connector_state, "tasks": task_states}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=DEFAULT_URL, help="URL base da API REST do Connect.")
@@ -75,6 +101,12 @@ def main() -> int:
     commands.add_parser("status", help="Consultar a raiz da API e confirmar disponibilidade.")
     commands.add_parser("list", help="Listar os conectores registrados.")
     commands.add_parser("plugins", help="Listar os plugins de conectores instalados.")
+
+    verify_parser = commands.add_parser(
+        "verify",
+        help="Exigir que conectores registrados e suas tasks estejam RUNNING.",
+    )
+    verify_parser.add_argument("names", nargs="+", help="Nomes dos conectores a verificar.")
 
     show_parser = commands.add_parser("show", help="Consultar configuração e estado de um conector.")
     show_parser.add_argument("name")
@@ -96,6 +128,8 @@ def main() -> int:
             result = request_json(f"{base_url}/connectors")
         elif args.command == "plugins":
             result = request_json(f"{base_url}/connector-plugins")
+        elif args.command == "verify":
+            result = [verify_connector(base_url, name) for name in args.names]
         elif args.command == "show":
             result = {
                 "config": redact_secrets(

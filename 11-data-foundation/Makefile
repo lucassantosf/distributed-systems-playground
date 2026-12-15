@@ -5,7 +5,7 @@ PROJECT_NAME ?= data-foundation
 COMPOSE ?= docker compose -p $(PROJECT_NAME)
 ENV_FILE := .env
 
-.PHONY: help check-env config up down status reset seed validate-seeds connect-status configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay init-clickhouse-dbt init-clickhouse-published configure-metabase-user configure-tenant-isolation build-dbt dbt-debug dbt-compile dbt-sources dbt-run-staging dbt-run-publication dbt-test build-archiver start-archiver stop-archiver test-archiver archive-list archive-read archive-report archive-validate replay-archive
+.PHONY: help check-env config up down status check-stack reset seed validate-seeds connect-status verify-connectors configure-postgres-cdc create-postgres-topic register-postgres-cdc configure-mysql-cdc create-mysql-topics register-mysql-cdc create-raw-bucket init-clickhouse-raw init-clickhouse-kafka init-clickhouse-replay init-clickhouse-dbt init-clickhouse-published configure-metabase-user configure-tenant-isolation build-dbt dbt-debug dbt-compile dbt-sources dbt-run-staging dbt-run-publication dbt-test dbt-build validate-e2e test-e2e validate-replay build-archiver start-archiver stop-archiver test-archiver test-connectors archive-list archive-read archive-report archive-validate replay-archive
 
 help:
 	@printf '%s\n' \
@@ -13,9 +13,11 @@ help:
 		'  make config                 Validar a configuração do Compose' \
 		'  make up                     Subir a infraestrutura local em background' \
 		'  make status                 Mostrar estado e healthchecks' \
+		'  make check-stack            Exigir que os serviços principais estejam saudáveis' \
 		'  make seed                   Criar tabelas e aplicar/reaplicar dados de exemplo' \
 		'  make validate-seeds         Validar os dados e referências entre as fontes' \
 		'  make connect-status         Verificar a API REST do Debezium Connect' \
+		'  make verify-connectors      Exigir que os conectores e suas tasks estejam RUNNING' \
 		'  make configure-postgres-cdc Criar usuário e publication para o CDC de pedidos' \
 		'  make create-postgres-topic Criar o tópico CDC de pedidos' \
 		'  make register-postgres-cdc  Registrar/atualizar o conector Debezium de pedidos' \
@@ -37,6 +39,11 @@ help:
 		'  make dbt-run-staging        Executar os modelos da camada staging' \
 		'  make dbt-run-publication    Executar os modelos de negócio e publicação' \
 		'  make dbt-test               Executar os testes dbt de qualidade e contrato' \
+		'  make dbt-build              Executar dbt build (modelos e testes)' \
+		'  make validate-e2e           Executar a validação ponta a ponta' \
+		'  make test-e2e               Executar os testes unitários do validador E2E' \
+		'  make validate-replay        Reconstruir e comparar os dados via MinIO' \
+		'  make test-connectors        Executar os testes do verificador de conectores' \
 		'  make replay-archive OBJECT=... [REPLAY_TARGET=sandbox] Reproduzir objeto MinIO' \
 		'  make build-archiver         Construir a imagem do arquivador e ferramentas' \
 		'  make start-archiver         Iniciar o consumidor Kafka que arquiva no MinIO' \
@@ -69,6 +76,20 @@ down: check-env
 status: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" ps
 
+check-stack: check-env
+	@set -eu; \
+	services='postgres mysql kafka connect minio clickhouse metabase'; \
+	output=$$($(COMPOSE) --env-file "$(ENV_FILE)" ps --format '{{.Service}} {{.State}} {{.Health}}'); \
+	for service in $$services; do \
+		state=$$(printf '%s\n' "$$output" | awk -v service="$$service" '$$1 == service { print $$2 " " $$3; exit }'); \
+		if [ "$$state" != "running healthy" ]; then \
+			printf 'FAIL: serviço %s esperado como "running healthy", encontrado "%s".\n' "$$service" "$${state:-ausente}" >&2; \
+			printf '%s\n' "$$output" >&2; \
+			exit 1; \
+		fi; \
+		printf 'PASS: %s saudável.\n' "$$service"; \
+	done
+
 seed: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T mysql sh -ec 'MYSQL_PWD="$$MYSQL_PASSWORD" exec mysql --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE"' < sources/mysql/schema.sql
 	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T postgres sh -ec 'PGPASSWORD="$$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' < sources/postgres/schema.sql
@@ -81,6 +102,9 @@ validate-seeds: check-env
 
 connect-status: check-env
 	@python3 scripts/connectors.py status
+
+verify-connectors: check-env connect-status
+	@python3 scripts/connectors.py verify postgresql-orders mysql-customers
 
 configure-postgres-cdc: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" exec -T postgres sh -ec 'PGPASSWORD="$$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' < sources/postgres/cdc-user.sql
@@ -155,6 +179,25 @@ dbt-run-publication: check-env build-dbt init-clickhouse-dbt init-clickhouse-pub
 
 dbt-test: check-env build-dbt init-clickhouse-dbt init-clickhouse-published
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt test
+
+dbt-build: check-env build-dbt init-clickhouse-dbt init-clickhouse-published
+	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile tools run --rm dbt build
+
+validate-e2e: check-env
+	@if [ ! -f scripts/validate_e2e.py ]; then \
+		printf 'Validador E2E não encontrado: scripts/validate_e2e.py\n' >&2; \
+		exit 1; \
+	fi
+	@PROJECT_NAME="$(PROJECT_NAME)" ENV_FILE="$(ENV_FILE)" python3 scripts/validate_e2e.py
+
+test-e2e:
+	@PYTHONPATH=scripts python3 -m unittest discover -s scripts/tests -p 'test_validate_e2e.py'
+
+validate-replay: check-env
+	@PROJECT_NAME="$(PROJECT_NAME)" ENV_FILE="$(ENV_FILE)" python3 scripts/validate_replay.py
+
+test-connectors:
+	@PYTHONPATH=scripts python3 -m unittest discover -s scripts/tests -p 'test_connectors.py'
 
 build-archiver: check-env
 	@$(COMPOSE) --env-file "$(ENV_FILE)" --profile capture build archiver
